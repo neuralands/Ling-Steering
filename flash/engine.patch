@@ -1,0 +1,3254 @@
+diff --git a/rc_chunk_delta_h.py b/rc_chunk_delta_h.py
+--- a/rc_chunk_delta_h.py
++++ b/rc_chunk_delta_h.py
+@@ -10,11 +10,12 @@
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
++import triton, triton.language as tl
+
+-from .index import prepare_chunk_indices, prepare_chunk_offsets
+-from .op import exp, exp2
+-from .utils import FLA_CHUNK_SIZE, use_cuda_graph
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices, prepare_chunk_offsets
++from rc_op import exp, exp2
++FLA_CHUNK_SIZE=64
++from sglang.kernels.ops.attention.fla.utils import use_cuda_graph
+
+ NUM_WARPS = [2, 4, 8, 16]
+ # Triton's AMD backend fails to lower this kernel with num_stages=4.
+@@ -33,12 +34,7 @@ _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4]
+-        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+-        for BV in [32, 64]
+-    ],
++    configs=[triton.Config({"BV": 32}, num_warps=4, num_stages=3)],
+     key=["H", "K", "V", "BT"],
+     use_cuda_graph=use_cuda_graph,
+ )
+diff --git a/rc_cumsum.py b/rc_cumsum.py
+--- a/rc_cumsum.py
++++ b/rc_cumsum.py
+@@ -10,10 +10,10 @@
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
++import triton, triton.language as tl
+
+-from .index import prepare_chunk_indices
+-from .utils import check_shared_mem, input_guard
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.utils import check_shared_mem, input_guard
+
+ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
+
+@@ -71,11 +71,7 @@ def chunk_local_cumsum_scalar_kernel(
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BS": BS}, num_warps=num_warps)
+-        for BS in BS_LIST
+-        for num_warps in [2, 4, 8]
+-    ],
++    configs=[triton.Config({"BS": 32}, num_warps=4, num_stages=3)],
+     key=["B", "H", "S", "BT", "IS_VARLEN", "REVERSE"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+diff --git a/rc_kda.py b/rc_kda.py
+--- a/rc_kda.py
++++ b/rc_kda.py
+@@ -12,18 +12,20 @@
+ import torch
+ import torch.nn as nn
+
+-from vllm.model_executor.custom_op import CustomOp
+-from vllm.triton_utils import tl, triton
+-from vllm.utils.math_utils import RCP_LN2, cdiv, next_power_of_2
+-
+-from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
+-from .cumsum import chunk_local_cumsum
+-from .fused_recurrent import fused_recurrent_gated_delta_rule_fwd_kernel
+-from .index import prepare_chunk_indices
+-from .l2norm import l2norm_fwd
+-from .op import exp2, log
+-from .solve_tril import solve_tril
+-from .utils import FLA_CHUNK_SIZE, is_amd
++
++import triton, triton.language as tl
++from triton import cdiv, next_power_of_2
++RCP_LN2=1.4426950216
++
++from rc_chunk_delta_h import chunk_gated_delta_rule_fwd_h
++from rc_cumsum import chunk_local_cumsum
++from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_fwd_kernel
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
++from rc_op import exp2, log
++from rc_solve_tril import solve_tril
++FLA_CHUNK_SIZE=64
++from sglang.kernels.ops.attention.fla.utils import is_amd
+
+ BT_LIST_AUTOTUNE = [32, 64, 128]
+ NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
+@@ -360,7 +362,15 @@ def layer_norm_gated_fwd(
+     if D > BD:
+         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+     if D <= 512:
+-        BT = 16
++        if T <= 256:
++            BT = 1
++            n_warps = 4
++        elif T <= 1024:
++            BT = 4
++            n_warps = 4
++        else:
++            BT = 16
++            n_warps = 8
+         layer_norm_gated_fwd_kernel[(cdiv(T, BT),)](
+             x=x,
+             g=g,
+@@ -380,7 +390,7 @@ def layer_norm_gated_fwd(
+             BT=BT,
+             ACTIVATION=activation,
+             IS_RMS_NORM=is_rms_norm,
+-            num_warps=8,
++            num_warps=n_warps,
+         )
+     else:
+         layer_norm_gated_fwd_kernel1[(T,)](
+@@ -453,8 +463,7 @@ def rms_norm_gated(
+     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
+
+
+-@CustomOp.register("fused_rms_norm_gated")
+-class FusedRMSNormGated(CustomOp):
++class FusedRMSNormGated(nn.Module):
+     def __init__(
+         self,
+         hidden_size: int,
+@@ -547,12 +556,7 @@ class FusedRMSNormGated(CustomOp):
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
+-        for BK in [32, 64]
+-        for num_warps in [1, 2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({"BK": 32}, num_warps=1, num_stages=3)],
+     key=["BC"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -651,7 +655,7 @@ def chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter(
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]],
++    configs=[triton.Config({}, num_warps=8, num_stages=3)],
+     key=["BK", "BT"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -818,11 +822,7 @@ def chunk_kda_scaled_dot_kkt_fwd(
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({}, num_warps=4, num_stages=3)],
+     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -967,13 +967,7 @@ def recompute_w_u_fwd(
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+-        for BK in [32, 64]
+-        for BV in [64, 128]
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=2)],
+     key=["BT"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -1478,12 +1472,7 @@ def chunk_kda_with_fused_gate(
+
+
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BT": bt}, num_warps=nw, num_stages=ns)
+-        for bt in BT_LIST_AUTOTUNE
+-        for nw in NUM_WARPS_AUTOTUNE
+-        for ns in [2, 3]
+-    ],
++    configs=[triton.Config({"BT": 32}, num_warps=32, num_stages=3)],
+     key=["H", "D"],
+ )
+ @triton.jit
+@@ -1587,3 +1576,139 @@ def fused_kda_gate(
+
+     y = y.view(*orig_shape, H, head_k_dim)
+     return y
++
++
++@triton.jit
++def layer_norm_gated_fp8_quant_fwd_kernel(
++    x_ptr,
++    g_ptr,
++    w_ptr,
++    q_ptr,
++    s_ptr,
++    eps,
++    M,
++    H: tl.constexpr,
++    g_stride_n,
++    g_stride_h,
++    D: tl.constexpr,
++    BT: tl.constexpr,
++    ACTIVATION: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    COL_MAJOR_SCALE: tl.constexpr = False,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    pid = tl.program_id(0)
++    InDtype = x_ptr.dtype.element_ty
++    OutDtype = q_ptr.dtype.element_ty
++    T = M * H
++    offs_t = pid * BT + tl.arange(0, BT)
++    m_t = offs_t < T
++    offs_d = tl.arange(0, D)
++
++    x_idx = offs_t[:, None].to(tl.int64) * D + offs_d[None, :]
++    b_x = tl.load(x_ptr + x_idx, mask=m_t[:, None], other=0.0).to(tl.float32)
++
++    b_var = tl.sum(b_x * b_x, axis=1) / D
++    b_rstd = 1.0 / tl.sqrt(b_var + eps)
++
++    b_w = tl.load(w_ptr + offs_d).to(tl.float32)
++    b_y = b_x * b_rstd[:, None] * b_w[None, :]
++
++    tok_idx = offs_t // H
++    head_idx = offs_t % H
++    g_idx = tok_idx[:, None].to(tl.int64) * g_stride_n + head_idx[:, None].to(tl.int64) * g_stride_h + offs_d[None, :]
++    b_g = tl.load(g_ptr + g_idx, mask=m_t[:, None], other=0.0).to(tl.float32)
++
++    if ACTIVATION == "swish" or ACTIVATION == "silu":
++        b_y = b_y * b_g * tl.sigmoid(b_g)
++    elif ACTIVATION == "sigmoid":
++        b_y = b_y * tl.sigmoid(b_g)
++
++    b_y_bf16 = b_y.to(InDtype).to(tl.float32)
++
++    absmax = tl.maximum(tl.max(tl.abs(b_y_bf16), axis=1), 1e-10)
++    scale = absmax / 448.0
++    if SCALE_UE8M0:
++        bits = scale.to(tl.uint32, bitcast=True)
++        mant = bits & 0x007FFFFF
++        exp = bits & 0x7F800000
++        exp = tl.where(mant != 0, exp + 0x00800000, exp)
++        scale = exp.to(tl.float32, bitcast=True)
++
++    q = tl.clamp(b_y_bf16 / scale[:, None], -448.0, 448.0).to(OutDtype)
++    tl.store(q_ptr + x_idx, q, mask=m_t[:, None])
++    if COL_MAJOR_SCALE:
++        s_idx = head_idx.to(tl.int64) * M + tok_idx.to(tl.int64)
++        tl.store(s_ptr + s_idx, scale, mask=m_t)
++    else:
++        tl.store(s_ptr + offs_t, scale, mask=m_t)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++def rms_norm_gated_fp8_quant(
++    x: torch.Tensor,
++    g: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float = 1e-6,
++    activation: str = "swish",
++    scale_ue8m0: bool = True,
++    col_major_scale: bool = False,
++):
++    assert x.shape[-1] == 128 and weight.shape == (128,)
++    x_c = x.contiguous()
++    if x_c.ndim == 4:
++        assert x_c.shape[0] == 1
++        x_3d = x_c.squeeze(0)
++    else:
++        x_3d = x_c
++    M, H, D = x_3d.shape
++    if g.ndim == 4:
++        assert g.shape[0] == 1
++        g_3d = g.squeeze(0)
++    elif g.ndim == 2:
++        g_3d = g.unflatten(-1, (H, D))
++    else:
++        g_3d = g
++    assert g_3d.shape == (M, H, D), f"unexpected g shape {g.shape} for {(M, H, D)}"
++    if g_3d.stride(-1) != 1:
++        g_3d = g_3d.contiguous()
++    g_stride_n = g_3d.stride(0)
++    g_stride_h = g_3d.stride(1)
++    q_fp8 = torch.empty((M, H * D), device=x.device, dtype=torch.float8_e4m3fn)
++    if col_major_scale:
++        x_scale_buf = torch.empty((H, M), device=x.device, dtype=torch.float32)
++        x_scale = x_scale_buf.t()
++    else:
++        x_scale_buf = torch.empty((M, H), device=x.device, dtype=torch.float32)
++        x_scale = x_scale_buf
++    T = M * H
++    if T == 0:
++        return q_fp8, x_scale
++    BT = 1 if T <= 256 else (4 if T <= 2048 else 8)
++    n_warps = 4 if BT <= 4 else 8
++    import os as _os_pdl
++    from sglang.kernels.jit.utils import is_arch_support_pdl as _has_pdl
++    _pdl = {"USE_GDC": True, "launch_pdl": True} if (_os_pdl.environ.get("SGLANG_OPT_PDL", "0") == "1" and _has_pdl()) else {}
++    layer_norm_gated_fp8_quant_fwd_kernel[(cdiv(T, BT),)](
++        x_3d,
++        g_3d,
++        weight,
++        q_fp8,
++        x_scale_buf,
++        eps=float(eps),
++        M=M,
++        H=H,
++        g_stride_n=g_stride_n,
++        g_stride_h=g_stride_h,
++        D=D,
++        BT=BT,
++        ACTIVATION=activation,
++        SCALE_UE8M0=scale_ue8m0,
++        COL_MAJOR_SCALE=col_major_scale,
++        num_warps=n_warps,
++        **_pdl,
++    )
++    return q_fp8, x_scale
+diff --git a/rc_op.py b/rc_op.py
+--- a/rc_op.py
++++ b/rc_op.py
+@@ -9,9 +9,10 @@
+
+ import os
+
+-from vllm.triton_utils import tl, tldevice, triton
++import triton, triton.language as tl
++from triton.language.extra import libdevice as tldevice
+
+-from .utils import is_gather_supported
++from sglang.kernels.ops.attention.fla.utils import is_gather_supported
+
+ if os.environ.get("FLA_USE_FAST_OPS", "0") == "1":
+     exp = tldevice.fast_expf
+diff --git a/rc_solve_tril.py b/rc_solve_tril.py
+--- a/rc_solve_tril.py
++++ b/rc_solve_tril.py
+@@ -12,11 +12,12 @@ import os
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
++import triton, triton.language as tl
+
+-from .index import prepare_chunk_indices
+-from .op import make_tensor_descriptor
+-from .utils import input_guard, is_amd, is_tma_supported
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from rc_op import make_tensor_descriptor
++from sglang.kernels.ops.attention.fla.utils import input_guard, is_amd
++is_tma_supported=False
+
+ FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
+ ALLOWED_TRIL_PRECISIONS = ["ieee", "tf32"] if is_amd else ["ieee", "tf32", "tf32x3"]
+@@ -216,11 +217,7 @@ def merge_16x16_to_32x32_inverse_kernel(
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4, 5]
+-    ],
++    configs=[triton.Config({}, num_warps=2, num_stages=3)],
+     key=["H", "BT", "IS_VARLEN"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+diff --git a/sglang/kernels/ops/activation/bailing_padded_swiglu.py b/sglang/kernels/ops/activation/bailing_padded_swiglu.py
+new file mode 100644
+--- /dev/null
++++ b/sglang/kernels/ops/activation/bailing_padded_swiglu.py
+@@ -0,0 +1,133 @@
++from __future__ import annotations
++
++import os
++import torch
++import triton
++import triton.language as tl
++from sglang.kernels.jit.utils import is_arch_support_pdl
++
++
++@triton.jit
++def _padded_silu_mul_bf16_kernel(
++    in_ptr,
++    out_ptr,
++    PAD_HALF: tl.constexpr,
++    EFF: tl.constexpr,
++    BLOCK: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    row = tl.program_id(0).to(tl.int64)
++    in_base = row * (2 * PAD_HALF)
++    out_base = row * PAD_HALF
++    for start in tl.static_range(0, PAD_HALF, BLOCK):
++        offs = start + tl.arange(0, BLOCK)
++        valid = offs < EFF
++        g = tl.load(in_ptr + in_base + offs, mask=valid, other=0.0).to(tl.float32)
++        u = tl.load(in_ptr + in_base + PAD_HALF + offs, mask=valid, other=0.0).to(tl.float32)
++        y = (g * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32) * u
++        y_bf16 = tl.where(valid, y.to(tl.bfloat16), tl.zeros([BLOCK], dtype=tl.bfloat16))
++        tl.store(out_ptr + out_base + offs, y_bf16, mask=offs < PAD_HALF)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++@triton.jit
++def _padded_silu_mul_group_quant_fp8_kernel(
++    in_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    PAD_HALF: tl.constexpr,
++    EFF: tl.constexpr,
++    N_GROUPS: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    COL_MAJOR_SCALE: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    row = tl.program_id(0).to(tl.int64)
++    grp = tl.program_id(1).to(tl.int64)
++    in_base = row * (2 * PAD_HALF)
++    out_base = row * PAD_HALF
++    offs = grp * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
++    valid = offs < EFF
++    g = tl.load(in_ptr + in_base + offs, mask=valid, other=0.0).to(tl.float32)
++    u = tl.load(in_ptr + in_base + PAD_HALF + offs, mask=valid, other=0.0).to(tl.float32)
++    y = (g * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32) * u
++    y_bf16 = tl.where(valid, y.to(tl.bfloat16).to(tl.float32), 0.0)
++    absmax = tl.maximum(tl.max(tl.abs(y_bf16), axis=0), 1e-10)
++    scale = absmax / 448.0
++    if SCALE_UE8M0:
++        bits = scale.to(tl.uint32, bitcast=True)
++        mant = bits & 0x007FFFFF
++        exp = bits & 0x7F800000
++        exp = tl.where(mant != 0, exp + 0x00800000, exp)
++        scale = exp.to(tl.float32, bitcast=True)
++    q = tl.clamp(y_bf16 / scale, -448.0, 448.0).to(q_ptr.dtype.element_ty)
++    tl.store(q_ptr + out_base + offs, q)
++    if COL_MAJOR_SCALE:
++        tl.store(s_ptr + grp * M + row, scale)
++    else:
++        tl.store(s_ptr + row * N_GROUPS + grp, scale)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++def padded_silu_and_mul_bf16(x: torch.Tensor, pad_half: int, eff: int) -> torch.Tensor:
++    assert x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()
++    orig_shape = x.shape
++    x_2d = x.view(-1, 2 * pad_half)
++    M = x_2d.shape[0]
++    out = torch.empty((M, pad_half), device=x.device, dtype=torch.bfloat16)
++    if M == 0:
++        return out.view(*orig_shape[:-1], pad_half)
++    block = 256 if pad_half >= 256 else triton.next_power_of_2(pad_half)
++    pdl = {"USE_GDC": True, "launch_pdl": True} if (os.environ.get("SGLANG_OPT_PDL", "0") == "1" and is_arch_support_pdl()) else {}
++    _padded_silu_mul_bf16_kernel[(M,)](
++        x_2d, out, PAD_HALF=pad_half, EFF=eff, BLOCK=block, num_warps=4, **pdl
++    )
++    return out.view(*orig_shape[:-1], pad_half)
++
++
++def padded_silu_and_mul_fp8_quant(
++    x: torch.Tensor,
++    pad_half: int,
++    eff: int,
++    *,
++    scale_ue8m0: bool,
++    col_major_scale: bool,
++):
++    assert x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and pad_half % 128 == 0
++    orig_shape = x.shape
++    x_2d = x.view(-1, 2 * pad_half)
++    M = x_2d.shape[0]
++    n_groups = pad_half // 128
++    q = torch.empty((M, pad_half), device=x.device, dtype=torch.float8_e4m3fn)
++    if col_major_scale:
++        s_buf = torch.empty((n_groups, M), device=x.device, dtype=torch.float32)
++        s = s_buf.t()
++    else:
++        s_buf = torch.empty((M, n_groups), device=x.device, dtype=torch.float32)
++        s = s_buf
++    if M == 0:
++        return q.view(*orig_shape[:-1], pad_half), s
++    pdl = {"USE_GDC": True, "launch_pdl": True} if (os.environ.get("SGLANG_OPT_PDL", "0") == "1" and is_arch_support_pdl()) else {}
++    _padded_silu_mul_group_quant_fp8_kernel[(M, n_groups)](
++        x_2d,
++        q,
++        s_buf,
++        M,
++        PAD_HALF=pad_half,
++        EFF=eff,
++        N_GROUPS=n_groups,
++        GROUP_SIZE=128,
++        SCALE_UE8M0=scale_ue8m0,
++        COL_MAJOR_SCALE=col_major_scale,
++        num_warps=4,
++        **pdl,
++    )
++    return q.view(*orig_shape[:-1], pad_half), s
+diff --git a/sglang/kernels/ops/activation/silu_and_mul_group_quant_fp8.py b/sglang/kernels/ops/activation/silu_and_mul_group_quant_fp8.py
+new file mode 100644
+--- /dev/null
++++ b/sglang/kernels/ops/activation/silu_and_mul_group_quant_fp8.py
+@@ -0,0 +1,179 @@
++from __future__ import annotations
++
++import os
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++from sglang.kernels.jit.utils import is_arch_support_pdl
++
++
++@triton.jit
++def _silu_and_mul_group_quant_fp8_kernel(
++    input_ptr,
++    output_ptr,
++    scale_ptr,
++    expert_ids_ptr,
++    K: tl.constexpr,
++    N_GROUPS: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    EXPERT_STEP: tl.constexpr,
++    HAS_EXPERT_MASK: tl.constexpr,
++    HAS_LIMIT: tl.constexpr,
++    SWIGLU_LIMIT: tl.constexpr,
++    ROUND_GATE_BEFORE_MUL: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    pid = tl.program_id(0)
++    row = pid // N_GROUPS
++    grp = pid % N_GROUPS
++
++    if HAS_EXPERT_MASK:
++        expert_id = tl.load(expert_ids_ptr + row // EXPERT_STEP)
++        if expert_id == -1:
++            return
++
++    InDtype = input_ptr.dtype.element_ty
++    row_i64 = row.to(tl.int64)
++    col_offs = grp * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
++    in_base = row_i64 * (2 * K)
++
++    gate_raw = tl.load(input_ptr + in_base + col_offs)
++    up_raw = tl.load(input_ptr + in_base + K + col_offs)
++
++    if HAS_LIMIT:
++        gate_raw = tl.minimum(gate_raw, SWIGLU_LIMIT)
++        up_raw = tl.maximum(tl.minimum(up_raw, SWIGLU_LIMIT), -SWIGLU_LIMIT)
++
++    gate_f32 = gate_raw.to(tl.float32)
++    act_gate = gate_f32 * tl.sigmoid(gate_f32)
++    if ROUND_GATE_BEFORE_MUL:
++        act_bf16 = (act_gate.to(InDtype) * up_raw).to(InDtype)
++    else:
++        act_bf16 = (act_gate * up_raw.to(tl.float32)).to(InDtype)
++
++    x_f32 = act_bf16.to(tl.float32)
++    absmax = tl.maximum(tl.max(tl.abs(x_f32), axis=0), 1e-10)
++    scale = absmax / 448.0
++    if SCALE_UE8M0:
++        bits = scale.to(tl.uint32, bitcast=True)
++        mant = bits & 0x007FFFFF
++        exp = bits & 0x7F800000
++        exp = tl.where(mant != 0, exp + 0x00800000, exp)
++        scale = exp.to(tl.float32, bitcast=True)
++
++    q = tl.clamp(x_f32 / scale, -448.0, 448.0).to(output_ptr.dtype.element_ty)
++    tl.store(output_ptr + row_i64 * K + col_offs, q)
++    tl.store(scale_ptr + row_i64 * N_GROUPS + grp, scale)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++@triton.jit
++def _silu_and_mul_row_group_quant_fp8_kernel(
++    input_ptr,
++    output_ptr,
++    scale_ptr,
++    expert_ids_ptr,
++    K: tl.constexpr,
++    N_GROUPS: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    EXPERT_STEP: tl.constexpr,
++    HAS_EXPERT_MASK: tl.constexpr,
++    HAS_LIMIT: tl.constexpr,
++    SWIGLU_LIMIT: tl.constexpr,
++    ROUND_GATE_BEFORE_MUL: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    row = tl.program_id(0)
++    if HAS_EXPERT_MASK:
++        expert_id = tl.load(expert_ids_ptr + row // EXPERT_STEP)
++        if expert_id == -1:
++            return
++
++    InDtype = input_ptr.dtype.element_ty
++    OutDtype = output_ptr.dtype.element_ty
++    row_i64 = row.to(tl.int64)
++    in_base = row_i64 * (2 * K)
++    out_base = row_i64 * K
++    s_base = row_i64 * N_GROUPS
++    g_offs = tl.arange(0, GROUP_SIZE)
++
++    for grp in tl.static_range(N_GROUPS):
++        col_offs = grp * GROUP_SIZE + g_offs
++        gate_raw = tl.load(input_ptr + in_base + col_offs)
++        up_raw = tl.load(input_ptr + in_base + K + col_offs)
++        if HAS_LIMIT:
++            gate_raw = tl.minimum(gate_raw, SWIGLU_LIMIT)
++            up_raw = tl.maximum(tl.minimum(up_raw, SWIGLU_LIMIT), -SWIGLU_LIMIT)
++        gate_f32 = gate_raw.to(tl.float32)
++        act_gate = gate_f32 * tl.sigmoid(gate_f32)
++        if ROUND_GATE_BEFORE_MUL:
++            act_bf16 = (act_gate.to(InDtype) * up_raw).to(InDtype)
++        else:
++            act_bf16 = (act_gate * up_raw.to(tl.float32)).to(InDtype)
++        x_f32 = act_bf16.to(tl.float32)
++        absmax = tl.maximum(tl.max(tl.abs(x_f32), axis=0), 1e-10)
++        scale = absmax / 448.0
++        if SCALE_UE8M0:
++            bits = scale.to(tl.uint32, bitcast=True)
++            mant = bits & 0x007FFFFF
++            exp = bits & 0x7F800000
++            exp = tl.where(mant != 0, exp + 0x00800000, exp)
++            scale = exp.to(tl.float32, bitcast=True)
++        q = tl.clamp(x_f32 / scale, -448.0, 448.0).to(OutDtype)
++        tl.store(output_ptr + out_base + col_offs, q)
++        tl.store(scale_ptr + s_base + grp, scale)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++def silu_and_mul_group_quant_fp8(
++    x: torch.Tensor,
++    group_size: int = 128,
++    *,
++    expert_ids: Optional[torch.Tensor] = None,
++    expert_step: int = 1,
++    swiglu_limit: Optional[float] = None,
++    scale_ue8m0: bool = True,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    assert x.is_cuda and x.dim() == 2 and x.is_contiguous()
++    num_rows, two_k = x.shape
++    assert two_k % (2 * group_size) == 0
++    k = two_k // 2
++    n_groups = k // group_size
++
++    out_fp8 = torch.empty((num_rows, k), device=x.device, dtype=torch.float8_e4m3fn)
++    out_scale = torch.empty((num_rows, n_groups), device=x.device, dtype=torch.float32)
++    if num_rows == 0:
++        return out_fp8, out_scale
++
++    has_mask = expert_ids is not None
++    has_limit = swiglu_limit is not None
++    _pdl = {"USE_GDC": True, "launch_pdl": True} if (os.environ.get("SGLANG_OPT_PDL", "0") == "1" and is_arch_support_pdl()) else {}
++    if num_rows <= 512:
++        _silu_and_mul_group_quant_fp8_kernel[(num_rows * n_groups,)](
++            x, out_fp8, out_scale, expert_ids if has_mask else x,
++            K=k, N_GROUPS=n_groups, GROUP_SIZE=group_size, EXPERT_STEP=expert_step,
++            HAS_EXPERT_MASK=has_mask, HAS_LIMIT=has_limit,
++            SWIGLU_LIMIT=float(swiglu_limit) if has_limit else 0.0,
++            ROUND_GATE_BEFORE_MUL=has_limit, SCALE_UE8M0=scale_ue8m0,
++            num_warps=4, **_pdl,
++        )
++    else:
++        _silu_and_mul_row_group_quant_fp8_kernel[(num_rows,)](
++            x, out_fp8, out_scale, expert_ids if has_mask else x,
++            K=k, N_GROUPS=n_groups, GROUP_SIZE=group_size, EXPERT_STEP=expert_step,
++            HAS_EXPERT_MASK=has_mask, HAS_LIMIT=has_limit,
++            SWIGLU_LIMIT=float(swiglu_limit) if has_limit else 0.0,
++            ROUND_GATE_BEFORE_MUL=has_limit, SCALE_UE8M0=scale_ue8m0,
++            num_warps=4, **_pdl,
++        )
++    return out_fp8, out_scale
+diff --git a/sglang/kernels/ops/attention/fla/kda.py b/sglang/kernels/ops/attention/fla/kda.py
+--- a/sglang/kernels/ops/attention/fla/kda.py
++++ b/sglang/kernels/ops/attention/fla/kda.py
+@@ -851,11 +851,7 @@ def softplus_fwd(x):
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BS": BS}, num_warps=num_warps)
+-        for BS in BS_LIST
+-        for num_warps in [2, 4, 8]
+-    ],
++    configs=[triton.Config({"BS": 32}, num_warps=2)],
+     key=["H", "S", "BT", "IS_VARLEN", "HAS_BETA"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+diff --git a/sglang/kernels/ops/attention/rotary_triton.py b/sglang/kernels/ops/attention/rotary_triton.py
+--- a/sglang/kernels/ops/attention/rotary_triton.py
++++ b/sglang/kernels/ops/attention/rotary_triton.py
+@@ -153,15 +153,15 @@ def triton_mrope_fused(
+     )
+
+
+-@triton.jit
++@triton.jit(do_not_specialize=["pos_stride0"])
+ def _triton_ernie45_rope_qk_fused(
+     q_ptr,
+     k_ptr,
+     cos_sin_cache_ptr,
+     positions_ptr,
+-    q_stride0: tl.constexpr,
+-    k_stride0: tl.constexpr,
+-    pos_stride0: tl.constexpr,
++    q_stride0,
++    k_stride0,
++    pos_stride0,
+     n_qh: tl.constexpr,
+     n_kh: tl.constexpr,
+     hd: tl.constexpr,
+@@ -173,7 +173,7 @@ def _triton_ernie45_rope_qk_fused(
+     is_neox_style: tl.constexpr,
+     match_cuda_rope: tl.constexpr,
+ ):
+-    pid = tl.program_id(0)
++    pid = tl.program_id(0).to(tl.int64)
+     q_ptr = q_ptr + pid * q_stride0
+     k_ptr = k_ptr + pid * k_stride0
+     half_rd = rd // 2
+diff --git a/sglang/kernels/ops/moe/fused_moe_triton_kernels.py b/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+--- a/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
++++ b/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+@@ -894,7 +894,7 @@ def invoke_fused_moe_kernel(
+                 if pad_k:
+                     A = F.pad(A, (0, pad_k))
+                 if _is_cuda:
+-                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
++                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k, scale_ue8m0=True)
+                 else:
+                     A, A_scale = per_token_group_quant_fp8(A, block_k)
+             assert triton.cdiv(A.shape[-1], block_k) == A_scale.shape[-1]
+diff --git a/sglang/kernels/ops/moe/moe_remap_align.py b/sglang/kernels/ops/moe/moe_remap_align.py
+new file mode 100644
+--- /dev/null
++++ b/sglang/kernels/ops/moe/moe_remap_align.py
+@@ -0,0 +1,170 @@
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.jit.utils import is_arch_support_pdl
++from sglang.kernels.ops.moe.moe_align_small_numel import SMALL_NUMEL_LIMIT
++
++
++@triton.jit
++def _map_topk_ids_to_local_experts_kernel(
++    topk_ids_ptr,
++    mapping_ptr,
++    out_ptr,
++    numel,
++    BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < numel
++    gid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
++    valid = mask & (gid >= 0)
++    safe_gid = tl.where(valid, gid, 0)
++    lid = tl.load(mapping_ptr + safe_gid, mask=valid, other=-1).to(tl.int32)
++    out = tl.where(gid < 0, -1, lid)
++    tl.store(out_ptr + offs, out, mask=mask)
++
++
++def map_topk_ids_to_local_experts_triton(
++    topk_ids: torch.Tensor,
++    local_expert_mapping: torch.Tensor,
++) -> torch.Tensor:
++    flat = topk_ids.reshape(-1)
++    numel = flat.numel()
++    out = torch.empty(topk_ids.shape, dtype=local_expert_mapping.dtype, device=topk_ids.device)
++    if numel == 0:
++        return out
++    BLOCK = 256 if numel > 128 else 64
++    grid = (triton.cdiv(numel, BLOCK),)
++    _map_topk_ids_to_local_experts_kernel[grid](
++        flat, local_expert_mapping, out.view(-1), numel, BLOCK=BLOCK, num_warps=4
++    )
++    return out
++
++
++@triton.jit
++def _remap_and_moe_align_small_numel_kernel(
++    global_topk_ids_ptr,
++    mapping_ptr,
++    local_topk_ids_ptr,
++    sorted_token_ids_ptr,
++    expert_ids_ptr,
++    num_tokens_post_pad_ptr,
++    num_experts,
++    block_size,
++    numel,
++    NP: tl.constexpr,
++    NB: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++    WRITE_INACTIVE_PREFIX_COUNT: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++
++    offs_p = tl.arange(0, NP)
++    mask_p = offs_p < numel
++    gid = tl.load(global_topk_ids_ptr + offs_p, mask=mask_p, other=-1).to(tl.int32)
++    valid_gid = mask_p & (gid >= 0)
++    safe_gid = tl.where(valid_gid, gid, 0)
++    mapped = tl.load(mapping_ptr + safe_gid, mask=valid_gid, other=-1).to(tl.int32)
++    ids = tl.where(gid < 0, -1, mapped)
++    tl.store(local_topk_ids_ptr + offs_p, ids, mask=mask_p)
++
++    bucket = tl.where(mask_p, (ids + 1).to(tl.int32), num_experts)
++    same = (bucket[None, :] == bucket[:, None]) & mask_p[None, :] & mask_p[:, None]
++    earlier = offs_p[None, :] < offs_p[:, None]
++    rank = tl.sum((same & earlier).to(tl.int32), axis=1)
++    cnt = tl.sum(same.to(tl.int32), axis=1)
++    padded_cnt = ((cnt + block_size - 1) // block_size) * block_size
++    is_rep = (rank == 0) & mask_p
++
++    smaller_rep = (bucket[None, :] < bucket[:, None]) & is_rep[None, :]
++    excl = tl.sum(smaller_rep.to(tl.int32) * padded_cnt[None, :], axis=1)
++
++    total = tl.sum(tl.where(is_rep, padded_cnt, 0), axis=0)
++    tl.store(num_tokens_post_pad_ptr, total.to(tl.int32))
++    if WRITE_INACTIVE_PREFIX_COUNT:
++        inactive_blocks = tl.sum(
++            tl.where(is_rep & (bucket == 0), padded_cnt // block_size, 0), axis=0
++        )
++        tl.store(num_tokens_post_pad_ptr + 1, inactive_blocks.to(tl.int32))
++
++    offs_b = tl.arange(0, NB)
++    b_start = offs_b * block_size
++    owns = (
++        is_rep[:, None]
++        & (b_start[None, :] >= excl[:, None])
++        & (b_start[None, :] < (excl + padded_cnt)[:, None])
++    )
++    blk_expert = tl.sum(owns.to(tl.int32) * (bucket[:, None] - 1), axis=0)
++    used_blocks = total // block_size
++    tl.store(expert_ids_ptr + offs_b, blk_expert, mask=offs_b < used_blocks)
++
++    n_fill = (total + NP - 1) // NP
++    for it in range(n_fill):
++        f_offs = it * NP + offs_p
++        tl.store(
++            sorted_token_ids_ptr + f_offs,
++            tl.full([NP], 0, tl.int32) + numel,
++            mask=f_offs < total,
++        )
++    tl.debug_barrier()
++    pos = excl + rank
++    tl.store(sorted_token_ids_ptr + pos, offs_p.to(tl.int32), mask=mask_p)
++
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++def remap_and_moe_align_small_numel(
++    global_topk_ids: torch.Tensor,
++    local_expert_mapping: torch.Tensor,
++    num_local_experts: int,
++    block_size: int,
++    *,
++    return_inactive_prefix_count: bool = False,
++):
++    numel = global_topk_ids.numel()
++    assert numel <= 128
++    num_experts_buckets = num_local_experts + 1
++    if numel < num_experts_buckets:
++        max_num_tokens_padded = numel * block_size
++    else:
++        max_num_tokens_padded = numel + num_experts_buckets * (block_size - 1)
++    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
++    max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
++
++    local_topk_ids = torch.empty(
++        global_topk_ids.shape, dtype=local_expert_mapping.dtype, device=global_topk_ids.device
++    )
++    sorted_ids = torch.empty(
++        (max_num_tokens_padded,), dtype=torch.int32, device=global_topk_ids.device
++    )
++    expert_ids = torch.empty(
++        (max_num_m_blocks,), dtype=torch.int32, device=global_topk_ids.device
++    )
++    num_tokens_post_pad = torch.empty(
++        (2 if return_inactive_prefix_count else 1,),
++        dtype=torch.int32,
++        device=global_topk_ids.device,
++    )
++    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
++    _remap_and_moe_align_small_numel_kernel[(1,)](
++        global_topk_ids.reshape(-1),
++        local_expert_mapping,
++        local_topk_ids.view(-1),
++        sorted_ids,
++        expert_ids,
++        num_tokens_post_pad,
++        num_experts_buckets,
++        block_size,
++        numel,
++        NP=(_np := triton.next_power_of_2(max(numel, 2))),
++        NB=triton.next_power_of_2(max(max_num_m_blocks, 2)),
++        WRITE_INACTIVE_PREFIX_COUNT=return_inactive_prefix_count,
++        num_warps=8 if _np >= 128 else 4,
++        **pdl_kwargs,
++    )
++    return local_topk_ids, sorted_ids, expert_ids, num_tokens_post_pad
+diff --git a/sglang/kernels/ops/quantization/fused_add_rmsnorm_fp8_quant.py b/sglang/kernels/ops/quantization/fused_add_rmsnorm_fp8_quant.py
+new file mode 100644
+--- /dev/null
++++ b/sglang/kernels/ops/quantization/fused_add_rmsnorm_fp8_quant.py
+@@ -0,0 +1,155 @@
++from __future__ import annotations
++
++import os
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++from sglang.kernels.jit.utils import is_arch_support_pdl
++
++
++@triton.jit
++def _fused_add_rmsnorm_group_quant_fp8_kernel(
++    x_ptr,
++    res_ptr,
++    w_ptr,
++    res_out_ptr,
++    bf16_out_ptr,
++    fp8_out_ptr,
++    scale_out_ptr,
++    scale_col_ptr,
++    M,
++    eps,
++    H: tl.constexpr,
++    N_GROUPS: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    HAS_RESIDUAL: tl.constexpr,
++    STORE_RESIDUAL: tl.constexpr,
++    STORE_BF16: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    COL_MAJOR_SCALE: tl.constexpr = False,
++    STORE_BOTH_SCALES: tl.constexpr = False,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    row = tl.program_id(0).to(tl.int64)
++    InDtype = x_ptr.dtype.element_ty
++    OutFp8 = fp8_out_ptr.dtype.element_ty
++
++    offs = tl.arange(0, H)
++    base = row * H
++    x_raw = tl.load(x_ptr + base + offs)
++
++    if HAS_RESIDUAL:
++        r_raw = tl.load(res_ptr + base + offs)
++        summed_bf16 = (x_raw.to(tl.float32) + r_raw.to(tl.float32)).to(InDtype)
++    else:
++        summed_bf16 = x_raw
++
++    if STORE_RESIDUAL:
++        tl.store(res_out_ptr + base + offs, summed_bf16)
++
++    summed_f32 = summed_bf16.to(tl.float32)
++    var = tl.sum(summed_f32 * summed_f32, axis=0) / H
++    rstd = tl.math.rsqrt(var + eps)
++
++    w_f32 = tl.load(w_ptr + offs).to(tl.float32)
++    y_bf16 = (summed_f32 * rstd * w_f32).to(InDtype)
++
++    if STORE_BF16:
++        tl.store(bf16_out_ptr + base + offs, y_bf16)
++
++    y_grp = tl.reshape(y_bf16.to(tl.float32), (N_GROUPS, GROUP_SIZE))
++    absmax = tl.maximum(tl.max(tl.abs(y_grp), axis=1), 1e-10)
++    scale = absmax / 448.0
++    if SCALE_UE8M0:
++        bits = scale.to(tl.uint32, bitcast=True)
++        mant = bits & 0x007FFFFF
++        exp = bits & 0x7F800000
++        exp = tl.where(mant != 0, exp + 0x00800000, exp)
++        scale = exp.to(tl.float32, bitcast=True)
++
++    q_grp = tl.clamp(y_grp / scale[:, None], -448.0, 448.0).to(OutFp8)
++    tl.store(fp8_out_ptr + base + offs, tl.reshape(q_grp, (H,)))
++    g_offs = tl.arange(0, N_GROUPS)
++    if COL_MAJOR_SCALE:
++        tl.store(scale_out_ptr + g_offs * M + row, scale)
++    else:
++        tl.store(scale_out_ptr + row * N_GROUPS + g_offs, scale)
++    if STORE_BOTH_SCALES:
++        tl.store(scale_col_ptr + g_offs * M + row, scale)
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
++
++def fused_add_rmsnorm_fp8_quant(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    residual: Optional[torch.Tensor] = None,
++    *,
++    return_bf16: bool = True,
++    inplace_residual: bool = False,
++    scale_ue8m0: bool = True,
++    col_major_scale: bool = False,
++    return_col_major_scale: bool = False,
++):
++    assert x.is_cuda and x.dim() == 2 and x.is_contiguous()
++    M, H = x.shape
++    assert H % 128 == 0 and (H & (H - 1)) == 0, f"H={H} must be power-of-2 multiple of 128"
++    n_groups = H // 128
++    has_res = residual is not None
++    if has_res:
++        res_out = residual if inplace_residual else torch.empty_like(residual)
++    else:
++        res_out = x
++    y_bf16 = torch.empty_like(x) if return_bf16 else None
++    y_fp8 = torch.empty((M, H), device=x.device, dtype=torch.float8_e4m3fn)
++    if col_major_scale:
++        y_scale_buf = torch.empty((n_groups, M), device=x.device, dtype=torch.float32)
++        y_scale = y_scale_buf.t()
++        y_scale_col_buf = y_scale_buf
++        store_both = False
++    else:
++        y_scale_buf = torch.empty((M, n_groups), device=x.device, dtype=torch.float32)
++        y_scale = y_scale_buf
++        if return_col_major_scale:
++            y_scale_col_buf = torch.empty((n_groups, M), device=x.device, dtype=torch.float32)
++            store_both = True
++        else:
++            y_scale_col_buf = y_scale_buf
++            store_both = False
++    if M == 0:
++        if return_col_major_scale:
++            return y_bf16, (y_fp8, y_scale), res_out, (y_fp8, y_scale_col_buf.t())
++        return y_bf16, (y_fp8, y_scale), res_out
++
++    _pdl = {"USE_GDC": True, "launch_pdl": True} if (os.environ.get("SGLANG_OPT_PDL", "0") == "1" and is_arch_support_pdl()) else {}
++    _fused_add_rmsnorm_group_quant_fp8_kernel[(M,)](
++        x,
++        residual if has_res else x,
++        weight,
++        res_out,
++        y_bf16 if return_bf16 else x,
++        y_fp8,
++        y_scale_buf,
++        y_scale_col_buf,
++        M,
++        float(eps),
++        H=H,
++        N_GROUPS=n_groups,
++        GROUP_SIZE=128,
++        HAS_RESIDUAL=has_res,
++        STORE_RESIDUAL=has_res,
++        STORE_BF16=return_bf16,
++        SCALE_UE8M0=scale_ue8m0,
++        COL_MAJOR_SCALE=col_major_scale,
++        STORE_BOTH_SCALES=store_both,
++        num_warps=8,
++        **_pdl,
++    )
++    if return_col_major_scale:
++        return y_bf16, (y_fp8, y_scale), res_out, (y_fp8, y_scale_col_buf.t())
++    return y_bf16, (y_fp8, y_scale), res_out
+diff --git a/sglang/srt/configs/bailing_hybrid.py b/sglang/srt/configs/bailing_hybrid.py
+--- a/sglang/srt/configs/bailing_hybrid.py
++++ b/sglang/srt/configs/bailing_hybrid.py
+@@ -85,7 +85,7 @@ class BailingHybridConfig(PretrainedConfig):
+         head_dim=128,
+         output_router_logits=False,
+         use_qk_norm=True,
+-        num_nextn_predict_layers=0,
++        num_nextn_predict_layers=1,
+         mtp_loss_scaling_factor=0,
+         moe_router_enable_expert_bias=False,
+         routed_scaling_factor=1.0,
+diff --git a/sglang/srt/entrypoints/http_server.py b/sglang/srt/entrypoints/http_server.py
+--- a/sglang/srt/entrypoints/http_server.py
++++ b/sglang/srt/entrypoints/http_server.py
+@@ -492,7 +492,12 @@ class ORJSONRequest(Request):
+
+     async def json(self) -> Any:
+         if not hasattr(self, "_json"):
+-            self._json = orjson.loads(await self.body())
++            raw = await self.body()
++            if len(raw) >= 16384 and self.scope.get("path") == "/v1/chat/completions":
++                from retention import load_chat_body
++                self._json = load_chat_body(raw, orjson.loads)
++            else:
++                self._json = orjson.loads(raw)
+         return self._json
+
+
+@@ -781,6 +786,8 @@ async def health_generate(request: Request) -> Response:
+     If the server is not running anything, this request will be run, so we know whether the server is healthy.
+     """
+
++    if request.url.path == "/health" and os.path.isfile(os.getenv("LING_DRAIN_FILE", "")):
++        return Response(status_code=503)
+     if _global_state.tokenizer_manager.gracefully_exit:
+         logger.info("Health check request received during shutdown. Returning 503.")
+         return Response(status_code=503)
+diff --git a/sglang/srt/entrypoints/openai/protocol.py b/sglang/srt/entrypoints/openai/protocol.py
+--- a/sglang/srt/entrypoints/openai/protocol.py
++++ b/sglang/srt/entrypoints/openai/protocol.py
+@@ -387,6 +387,13 @@ class PDRoutingFields(BaseModel):
+
+
+ class CompletionRequest(PDRoutingFields):
++
++    @model_validator(mode="before")
++    @classmethod
++    def adapt_recheck(cls, data):
++        from steering_settings import openai
++        return openai(data, chat=False)
++
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/completions/create
+     model: str = Field(
+@@ -499,6 +506,8 @@ class SglExt(BaseModel):
+     input_ids: Optional[List[int]] = None
+     output_ids: Optional[List[List[int]]] = None
+
++    thinking_history: Optional[List[List[int]]] = None
++
+     def split_ids(self) -> Tuple[Optional[SglExt], Optional[SglExt]]:
+         """Split set fields into (non_ids, ids); a side with no set fields is None."""
+         non_ids: Dict[str, Any] = {}
+@@ -974,6 +983,13 @@ class DocSplitOptions(BaseModel):
+
+
+ class ChatCompletionRequest(PDRoutingFields):
++
++    @model_validator(mode="before")
++    @classmethod
++    def adapt_recheck(cls, data):
++        from steering_settings import openai
++        return openai(data, chat=True)
++
+     _response_parser_prefix: str = PrivateAttr(default="")
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+@@ -1149,6 +1165,15 @@ class ChatCompletionRequest(PDRoutingFields):
+         "repetition_penalty": 1.0,
+     }
+
++    @field_validator("input_ids", mode="wrap")
++    @classmethod
++    def validate_flat_prompt(cls, value, handler):
++        if type(value) is list and len(value) >= 4096:
++            from retention import flat_ids
++            if flat_ids(value):
++                return value.copy()
++        return handler(value)
++
+     @model_validator(mode="wrap")
+     @classmethod
+     def set_tool_choice_default(cls, values, handler):
+@@ -1417,6 +1442,8 @@ class ChatMessage(BaseModel):
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+         data = handler(self)
++        if "reasoning_content" in data:
++            data["reasoning"] = data.pop("reasoning_content")
+         if self.tool_calls is None:
+             data.pop("tool_calls", None)
+         return data
+@@ -1472,6 +1499,11 @@ class ChatCompletionResponse(BaseModel):
+         data = handler(self)
+         if self.sglext is None:
+             data.pop("sglext", None)
++        if self.model == "Ling-3.2-flash":
++            for item in data.get("choices", []):
++                message = item.get("message", {})
++                if "reasoning" in message:
++                    message["reasoning_content"] = message.pop("reasoning")
+         return data
+
+
+@@ -1485,6 +1517,8 @@ class DeltaMessage(BaseModel):
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler, info: SerializationInfo):
+         data = handler(self)
++        if "reasoning_content" in data:
++            data["reasoning"] = data.pop("reasoning_content")
+         # Without the context, null keys stay: OpenAI SDK clients read
+         # reasoning_content as an attribute.
+         if _is_stream_delta(info):
+diff --git a/sglang/srt/entrypoints/openai/serving_chat.py b/sglang/srt/entrypoints/openai/serving_chat.py
+--- a/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1021,6 +1021,10 @@ class OpenAIServingChat(OpenAIServingBase):
+         validate_max_output_tokens: bool = True,
+     ) -> str | None:
+         """Validate that the input is valid."""
++        import steering_pipeline
++        invalid = steering_pipeline.validate(request)
++        if invalid:
++            return invalid
+         if not request.messages:
+             return "Messages cannot be empty."
+
+@@ -1110,6 +1114,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                     "or contains a cycle."
+                 )
+
++        if request.effective_max_tokens is None:
++            request.max_tokens = 131072
++        if not 1 <= request.effective_max_tokens <= 131072:
++            return "Generation limit must be between 1 and 131072 tokens."
+         max_output_tokens = request.effective_max_tokens
+         server_context_length = get_model().context_length
+         if (
+@@ -2374,8 +2382,13 @@ class OpenAIServingChat(OpenAIServingBase):
+     ) -> StreamingResponse | ErrorResponse:
+         """Handle streaming chat completion request"""
+         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+-        generator = self._generate_chat_stream(
+-            adapted_request, request, raw_request, wire=wire_response
++        from steering_stream import buffered_chat
++
++        usage = should_include_usage(
++            request.stream_options, get_serving().stream_response_default_include_usage
++        )
++        generator = buffered_chat(
++            self, adapted_request, request, raw_request, wire_response, usage
+         )
+
+         # Kick-start the generator to trigger validation before HTTP 200 is sent.
+@@ -2397,9 +2410,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         return _ClosingStreamingResponse(
+             prepend_first_chunk(),
+             media_type="text/event-stream",
+-            # The first chunk is out, so the wire has seen the first engine event.
+-            headers=wire_response.headers() or None,
+-            background=self.tokenizer_manager.create_abort_task(adapted_request),
++            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+         )
+
+     async def _generate_chat_stream(
+@@ -2853,9 +2864,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         ),
+     ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
+         try:
+-            ret = await self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
+-            ).__anext__()
++            import steering_pipeline
++            ret = await steering_pipeline.generate(self.tokenizer_manager, adapted_request, raw_request, chat=request)
+         except ValueError as e:
+             return self.create_error_response(str(e))
+
+@@ -2927,6 +2937,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         output_ids = None
+         if self._should_return_output_ids(request):
+             output_ids = [list(ret_item["output_ids"]) for ret_item in ret]
++        history = ret[0]["meta_info"].get("thinking_history")
+         response_sglext = None
+         if (
+             routed_experts
+@@ -2934,8 +2945,10 @@ class OpenAIServingChat(OpenAIServingBase):
+             or spec_tokens_details
+             or input_ids is not None
+             or output_ids is not None
++            or history is not None
+         ):
+             response_sglext = SglExt(
++                thinking_history=history,
+                 routed_experts=routed_experts,
+                 cached_tokens_details=cached_tokens_details,
+                 spec_tokens_details=spec_tokens_details,
+diff --git a/sglang/srt/entrypoints/openai/sse_utils.py b/sglang/srt/entrypoints/openai/sse_utils.py
+--- a/sglang/srt/entrypoints/openai/sse_utils.py
++++ b/sglang/srt/entrypoints/openai/sse_utils.py
+@@ -10,7 +10,14 @@ _SSE_DATA_B = b"data: "
+ _SSE_NL_B = b"\n\n"
+
+
+-class StreamDelta(msgspec.Struct, omit_defaults=True):
++class StreamDelta(msgspec.Struct, omit_defaults=True, rename={"reasoning_content": "reasoning"}):
++
++    reasoning_content: Union[Optional[str], msgspec.UnsetType]
++    role: Optional[str] = None
++    content: Optional[str] = None
++
++
++class OfficialStreamDelta(msgspec.Struct, omit_defaults=True):
+     """Delta content for streaming responses.
+
+     OpenAI Python SDK's ChoiceDelta does not declare reasoning_content; it is
+@@ -88,7 +95,7 @@ def build_sse_content(
+     """
+     if reasoning_content is None and omit_null_reasoning:
+         reasoning_content = msgspec.UNSET
+-    delta = StreamDelta(
++    delta = (OfficialStreamDelta if model == "Ling-3.2-flash" else StreamDelta)(
+         role=role,
+         content=content,
+         reasoning_content=reasoning_content,
+diff --git a/sglang/srt/function_call/ling3_detector.py b/sglang/srt/function_call/ling3_detector.py
+--- a/sglang/srt/function_call/ling3_detector.py
++++ b/sglang/srt/function_call/ling3_detector.py
+@@ -21,6 +21,13 @@ class Ling3Detector(Glm4MoeDetector):
+         re.DOTALL,
+     )
+
++    def _parse_argument_pairs(self, pairs, func_name, tools):
++        arguments = super()._parse_argument_pairs(pairs, func_name, tools)
++        flag = arguments.get("is_input")
++        if func_name == "execute_bash" and isinstance(flag, str) and flag.lower() in ("true", "false"):
++            arguments["is_input"] = flag.lower()
++        return arguments
++
+     def __init__(self):
+         super().__init__()
+         self.func_detail_regex = re.compile(
+diff --git a/sglang/srt/layers/attention/flashmla_backend.py b/sglang/srt/layers/attention/flashmla_backend.py
+--- a/sglang/srt/layers/attention/flashmla_backend.py
++++ b/sglang/srt/layers/attention/flashmla_backend.py
+@@ -9,7 +9,9 @@ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
+
+ import torch
++import os
+ import triton
++import triton.language as tl
+
+ from sglang.kernels.ops.attention.kv_indices import (
+     create_flashmla_kv_indices_triton,
+@@ -35,6 +37,90 @@ logger = logging.getLogger(__name__)
+
+ PAGE_SIZE = 64
+
++_FLASHMLA_BF16_LOCAL_VERIFY = os.environ.get("SGLANG_FLASHMLA_BF16_LOCAL_VERIFY", "1") == "1"
++
++
++@triton.jit
++def _mla_local_verify_merge_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    o_pfx_ptr,
++    lse_pfx_ptr,
++    pfx_lens_ptr,
++    o_out_ptr,
++    sm_scale: tl.constexpr,
++    S_Q: tl.constexpr,
++    H_Q: tl.constexpr,
++    D_NOPE: tl.constexpr,
++    D_PE: tl.constexpr,
++    D_K: tl.constexpr,
++    Q_STRIDE_B: tl.constexpr,
++    Q_STRIDE_S: tl.constexpr,
++    Q_STRIDE_H: tl.constexpr,
++    K_STRIDE_B,
++    K_STRIDE_S,
++    V_STRIDE_B,
++    V_STRIDE_S,
++    OP_STRIDE_B: tl.constexpr,
++    OP_STRIDE_S: tl.constexpr,
++    OP_STRIDE_H: tl.constexpr,
++    LSE_STRIDE_B: tl.constexpr,
++    LSE_STRIDE_H: tl.constexpr,
++    LSE_STRIDE_S: tl.constexpr,
++    OO_STRIDE_B: tl.constexpr,
++    OO_STRIDE_S: tl.constexpr,
++    OO_STRIDE_H: tl.constexpr,
++    USE_GDC: tl.constexpr = False,
++):
++    if USE_GDC:
++        tl.extra.cuda.gdc_wait()
++    b = tl.program_id(0)
++    h = tl.program_id(1)
++    pfx_len = tl.load(pfx_lens_ptr + b)
++    has_pfx = pfx_len > 0
++
++    offs_d = tl.arange(0, D_NOPE)
++    offs_pe = tl.arange(0, D_PE)
++    offs_s = tl.arange(0, S_Q)
++
++    k_base = b * K_STRIDE_B + offs_s[:, None] * K_STRIDE_S
++    k_nope = tl.load(k_ptr + k_base + offs_d[None, :]).to(tl.float32)
++    k_pe = tl.load(k_ptr + k_base + D_NOPE + offs_pe[None, :]).to(tl.float32)
++    v_base = b * V_STRIDE_B + offs_s[:, None] * V_STRIDE_S
++    v_loc = tl.load(v_ptr + v_base + offs_d[None, :]).to(tl.float32)
++
++    for i in tl.static_range(S_Q):
++        q_base = b * Q_STRIDE_B + i * Q_STRIDE_S + h * Q_STRIDE_H
++        q_nope = tl.load(q_ptr + q_base + offs_d).to(tl.float32)
++        q_pe = tl.load(q_ptr + q_base + D_NOPE + offs_pe).to(tl.float32)
++        scores = tl.sum(q_nope[None, :] * k_nope, axis=1) + tl.sum(q_pe[None, :] * k_pe, axis=1)
++        scores = scores * sm_scale
++        scores = tl.where(offs_s <= i, scores, float("-inf"))
++        m_loc = tl.max(scores, axis=0)
++        p_loc = tl.exp(scores - m_loc)
++        s_loc = tl.sum(p_loc, axis=0)
++        lse_loc = m_loc + tl.log(s_loc)
++        o_loc = tl.sum((p_loc[:, None] / s_loc) * v_loc, axis=0)
++
++        oo_base = b * OO_STRIDE_B + i * OO_STRIDE_S + h * OO_STRIDE_H
++        if has_pfx:
++            op_base = b * OP_STRIDE_B + i * OP_STRIDE_S + h * OP_STRIDE_H
++            o_pfx = tl.load(o_pfx_ptr + op_base + offs_d).to(tl.float32)
++            lse_pfx = tl.load(
++                lse_pfx_ptr + b * LSE_STRIDE_B + h * LSE_STRIDE_H + i * LSE_STRIDE_S
++            ).to(tl.float32)
++            valid_pfx = (lse_pfx > -1e30) & (lse_pfx < 1e30)
++            m = tl.where(valid_pfx, tl.maximum(lse_pfx, lse_loc), lse_loc)
++            w_pfx = tl.where(valid_pfx, tl.exp(lse_pfx - m), 0.0)
++            w_loc = tl.exp(lse_loc - m)
++            o_merged = (w_pfx * o_pfx + w_loc * o_loc) / (w_pfx + w_loc)
++        else:
++            o_merged = o_loc
++        tl.store(o_out_ptr + oo_base + offs_d, o_merged.to(tl.bfloat16))
++    if USE_GDC:
++        tl.extra.cuda.gdc_launch_dependents()
++
+
+ @dataclass
+ class FlashMLADecodeMetadata:
+@@ -44,6 +130,8 @@ class FlashMLADecodeMetadata:
+     # K lens the kernel reads for draft-extend (window-aligned, device int32).
+     # Decode/verify compute theirs inline from forward_batch.seq_lens.
+     seq_lens_k: Optional[torch.Tensor] = None
++    verify_prefix_lens: Optional[torch.Tensor] = None
++    verify_safe_prefix_lens: Optional[torch.Tensor] = None
+
+     def __init__(
+         self,
+@@ -51,11 +139,15 @@ class FlashMLADecodeMetadata:
+         num_splits: Optional[torch.Tensor] = None,
+         block_kv_indices: Optional[torch.Tensor] = None,
+         seq_lens_k: Optional[torch.Tensor] = None,
++        verify_prefix_lens: Optional[torch.Tensor] = None,
++        verify_safe_prefix_lens: Optional[torch.Tensor] = None,
+     ):
+         self.flashmla_metadata = flashmla_metadata
+         self.num_splits = num_splits
+         self.block_kv_indices = block_kv_indices
+         self.seq_lens_k = seq_lens_k
++        self.verify_prefix_lens = verify_prefix_lens
++        self.verify_safe_prefix_lens = verify_safe_prefix_lens
+
+
+ class FlashMLABackend(FlashInferMLAAttnBackend):
+@@ -105,6 +197,10 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+         self.cuda_graph_num_splits_view = None
+         # Static K-lens buffer bound by the draft-extend graph kernel.
+         self.cuda_graph_draft_extend_seq_lens_k = None
++        self.cuda_graph_verify_prefix_lens = None
++        self.cuda_graph_verify_safe_prefix_lens = None
++        self.bf16_local_verify = _FLASHMLA_BF16_LOCAL_VERIFY and self.is_fp8_kvcache
++        self._ones_scale = torch.ones((1,), dtype=torch.float32, device=self.device)
+         self._verify_mask = None
+         self._eager_kv_indices_buf = None
+         # The worker fetches the tree-mask scratch from the target backend
+@@ -209,6 +305,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+             )
+         elif forward_batch.forward_mode.is_target_verify():
+             seq_lens = forward_batch.seq_lens + self.num_draft_tokens
++            prefix_lens = forward_batch.seq_lens.to(torch.int32)
++            safe_prefix_lens = prefix_lens.clamp_min(1) if self.bf16_local_verify else None
+
+             max_seqlen_pad = triton.cdiv(eager_max_k + self.num_draft_tokens, PAGE_SIZE)
+             block_kv_indices = self._eager_block_kv_indices(bs, max_seqlen_pad)
+@@ -229,8 +327,9 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+                     self.req_to_token.stride(0),
+                     block_kv_indices.stride(0),
+                 )
++            meta_seqlens = safe_prefix_lens if self.bf16_local_verify else seq_lens.to(torch.int32)
+             mla_metadata, num_splits = self._call_get_mla_metadata(
+-                seq_lens.to(torch.int32),
++                meta_seqlens,
+                 self.num_draft_tokens * self.num_q_heads,
+                 1,
+                 is_fp8_kvcache=self.is_fp8_kvcache,
+@@ -239,6 +338,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+                 mla_metadata,
+                 num_splits,
+                 block_kv_indices,
++                verify_prefix_lens=prefix_lens if self.bf16_local_verify else None,
++                verify_safe_prefix_lens=safe_prefix_lens,
+             )
+         elif forward_batch.forward_mode.is_draft_extend_v2():
+             # Fixed-q draft-extend: every q window is num_draft_tokens wide
+@@ -319,6 +420,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+             self.cuda_graph_draft_extend_seq_lens_k = torch.ones(
+                 max_bs, dtype=torch.int32, device="cuda"
+             )
++            self.cuda_graph_verify_prefix_lens = torch.ones(
++                max_bs, dtype=torch.int32, device="cuda"
++            )
++            self.cuda_graph_verify_safe_prefix_lens = torch.ones(
++                max_bs, dtype=torch.int32, device="cuda"
++            )
+             # Target verify never reaches the parent's mask read: every
+             # init_forward_metadata* branch handles is_target_verify() itself and
+             # only falls through to super() otherwise.
+@@ -350,17 +457,22 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+             seq_lens = seq_lens[:bs]
+             seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
+
++            verify_raw_prefix_lens = None
+             if forward_mode.is_target_verify():
+-                seq_lens = seq_lens + self.num_draft_tokens
+-                if seq_lens_cpu is not None:
+-                    seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
++                verify_raw_prefix_lens = seq_lens.to(torch.int32)
++                if not self.bf16_local_verify:
++                    seq_lens = seq_lens + self.num_draft_tokens
++                    if seq_lens_cpu is not None:
++                        seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
++                else:
++                    seq_lens = verify_raw_prefix_lens.clamp_min(1)
+             # draft_extend_v2 graph batches arrive with the padded q window
+             # already included in seq_lens; use them as-is.
+
+             # Tight block-table slice when the CPU mirror is free; static
+             # bound otherwise (no D2H; kernel reads are capped by seq_lens_k).
+             if seq_lens_cpu is not None:
+-                max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
++                max_seqlen_pad = max(1, triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE))
+             else:
+                 max_seqlen_pad = self.cuda_graph_kv_indices.shape[1]
+
+@@ -427,16 +539,25 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+             self.cuda_graph_num_splits[: bs + 1].copy_(num_splits)
+
+             seq_lens_k = None
++            v_pfx_buf = None
++            v_safe_pfx_buf = None
+             if forward_mode.is_draft_extend_v2():
+                 # The graph kernel binds this static buffer; refresh per replay.
+                 self.cuda_graph_draft_extend_seq_lens_k[:bs].copy_(seq_lens)
+                 seq_lens_k = self.cuda_graph_draft_extend_seq_lens_k[:bs]
++            elif forward_mode.is_target_verify() and self.bf16_local_verify:
++                self.cuda_graph_verify_prefix_lens[:bs].copy_(verify_raw_prefix_lens)
++                self.cuda_graph_verify_safe_prefix_lens[:bs].copy_(seq_lens)
++                v_pfx_buf = self.cuda_graph_verify_prefix_lens[:bs]
++                v_safe_pfx_buf = self.cuda_graph_verify_safe_prefix_lens[:bs]
+
+             self.forward_metadata = FlashMLADecodeMetadata(
+                 self.cuda_graph_mla_metadata_view,
+                 self.cuda_graph_num_splits_view,
+                 self.cuda_graph_kv_indices[:bs, :max_seqlen_pad],
+                 seq_lens_k,
++                verify_prefix_lens=v_pfx_buf,
++                verify_safe_prefix_lens=v_safe_pfx_buf,
+             )
+
+     def get_cuda_graph_seq_len_fill_value(self):
+@@ -564,33 +685,94 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
+                     descale_q = layer.k_scale.reshape(1)
+                     descale_k = layer.k_scale.reshape(1)
+                 else:
+-                    q_scale = torch.ones(
+-                        (1,), dtype=torch.float32, device=reshape_q.device
+-                    )
+-                    descale_q = torch.ones(
+-                        (1,), dtype=torch.float32, device=reshape_q.device
+-                    )
+-                    descale_k = torch.ones(
+-                        (1,), dtype=torch.float32, device=reshape_q.device
+-                    )
++                    q_scale = self._ones_scale
++                    descale_q = self._ones_scale
++                    descale_k = self._ones_scale
+
+                 q_shape = reshape_q.shape
+                 reshape_q_2d = reshape_q.reshape(-1, q_shape[-1])
+                 reshape_q_fp8_2d, _ = scaled_fp8_quant(reshape_q_2d, q_scale)
+                 reshape_q_fp8 = reshape_q_fp8_2d.reshape(q_shape)
+-                o, _ = self._call_flash_mla_with_kvcache(
+-                    q=reshape_q_fp8,
+-                    k_cache=paged_view(k_cache, PAGE_SIZE),
+-                    block_table=self.forward_metadata.block_kv_indices[:bs],
+-                    cache_seqlens=cache_seqlens,
+-                    head_dim_v=self.kv_lora_rank,
+-                    tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
+-                    num_splits=self.forward_metadata.num_splits,
+-                    softmax_scale=layer.scaling,
+-                    causal=True,
+-                    descale_q=descale_q,
+-                    descale_k=descale_k,
++                use_bf16_local = (
++                    self.bf16_local_verify
++                    and forward_batch.forward_mode.is_target_verify()
++                    and k is not None
++                    and v is not None
++                    and self.forward_metadata.verify_safe_prefix_lens is not None
++                    and reshape_q.shape[1] == self.num_draft_tokens
+                 )
++                if use_bf16_local:
++                    o_pfx, lse_pfx = self._call_flash_mla_with_kvcache(
++                        q=reshape_q_fp8,
++                        k_cache=paged_view(k_cache, PAGE_SIZE),
++                        block_table=self.forward_metadata.block_kv_indices[:bs],
++                        cache_seqlens=self.forward_metadata.verify_safe_prefix_lens[:bs],
++                        head_dim_v=self.kv_lora_rank,
++                        tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
++                        num_splits=self.forward_metadata.num_splits,
++                        softmax_scale=layer.scaling,
++                        causal=False,
++                        descale_q=descale_q,
++                        descale_k=descale_k,
++                    )
++                    s_q = reshape_q.shape[1]
++                    h_q = layer.tp_q_head_num
++                    k_3d = k.squeeze(1).view(bs, s_q, layer.head_dim)
++                    v_3d = v.squeeze(1).view(bs, s_q, layer.v_head_dim)
++                    o = o_pfx
++                    from sglang.kernels.jit.utils import is_arch_support_pdl as _fmla_has_pdl
++                    _fmla_pdl = (
++                        {"USE_GDC": True, "launch_pdl": True}
++                        if (os.environ.get("SGLANG_OPT_PDL", "0") == "1" and _fmla_has_pdl())
++                        else {}
++                    )
++                    _mla_local_verify_merge_kernel[(bs, h_q)](
++                        reshape_q,
++                        k_3d,
++                        v_3d,
++                        o_pfx,
++                        lse_pfx,
++                        self.forward_metadata.verify_prefix_lens[:bs],
++                        o,
++                        sm_scale=float(layer.scaling),
++                        S_Q=s_q,
++                        H_Q=h_q,
++                        D_NOPE=self.kv_lora_rank,
++                        D_PE=self.qk_rope_head_dim,
++                        D_K=layer.head_dim,
++                        Q_STRIDE_B=reshape_q.stride(0),
++                        Q_STRIDE_S=reshape_q.stride(1),
++                        Q_STRIDE_H=reshape_q.stride(2),
++                        K_STRIDE_B=k_3d.stride(0),
++                        K_STRIDE_S=k_3d.stride(1),
++                        V_STRIDE_B=v_3d.stride(0),
++                        V_STRIDE_S=v_3d.stride(1),
++                        OP_STRIDE_B=o_pfx.stride(0),
++                        OP_STRIDE_S=o_pfx.stride(1),
++                        OP_STRIDE_H=o_pfx.stride(2),
++                        LSE_STRIDE_B=lse_pfx.stride(0),
++                        LSE_STRIDE_H=lse_pfx.stride(1),
++                        LSE_STRIDE_S=lse_pfx.stride(2),
++                        OO_STRIDE_B=o.stride(0),
++                        OO_STRIDE_S=o.stride(1),
++                        OO_STRIDE_H=o.stride(2),
++                        num_warps=4,
++                        **_fmla_pdl,
++                    )
++                else:
++                    o, _ = self._call_flash_mla_with_kvcache(
++                        q=reshape_q_fp8,
++                        k_cache=paged_view(k_cache, PAGE_SIZE),
++                        block_table=self.forward_metadata.block_kv_indices[:bs],
++                        cache_seqlens=cache_seqlens,
++                        head_dim_v=self.kv_lora_rank,
++                        tile_scheduler_metadata=self.forward_metadata.flashmla_metadata,
++                        num_splits=self.forward_metadata.num_splits,
++                        softmax_scale=layer.scaling,
++                        causal=True,
++                        descale_q=descale_q,
++                        descale_k=descale_k,
++                    )
+             else:
+                 o, _ = self._call_flash_mla_with_kvcache(
+                     q=reshape_q,
+diff --git a/sglang/srt/layers/attention/hybrid_attn_backend.py b/sglang/srt/layers/attention/hybrid_attn_backend.py
+--- a/sglang/srt/layers/attention/hybrid_attn_backend.py
++++ b/sglang/srt/layers/attention/hybrid_attn_backend.py
+@@ -85,7 +85,7 @@ class HybridAttnBackend(AttentionBackend):
+         """
+         if forward_mode.is_decode_or_idle():
+             return self.decode_backend
+-        elif forward_mode.is_target_verify():
++        elif forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
+             return self.target_verify_backend()
+         else:
+             return self.prefill_backend
+diff --git a/sglang/srt/layers/attention/linear/kernels/kda_triton.py b/sglang/srt/layers/attention/linear/kernels/kda_triton.py
+--- a/sglang/srt/layers/attention/linear/kernels/kda_triton.py
++++ b/sglang/srt/layers/attention/linear/kernels/kda_triton.py
+@@ -260,6 +260,16 @@ class TritonKDAKernel(LinearAttnKernelBase):
+             )
+             if out is not None:
+                 return out
++        if beta_is_raw and not return_intermediate_states and not kwargs.get('is_spec_decode') and not torch.cuda.is_current_stream_capturing() and kwargs.get("track_state") is None:
++            from rc_kda import chunk_kda as reference_chunk, fused_kda_gate
++            assert kwargs.get("track_state") is None
++            gate=fused_kda_gate(g.reshape(q.shape[1],-1).contiguous(), A_log, q.size(-1),g_bias=dt_bias,lower_bound=lower_bound)
++            out,state=reference_chunk(
++                q=q,k=k,v=v,g=gate.unsqueeze(0),beta=beta.float().sigmoid().reshape(q.shape[:3]).contiguous(),
++                initial_state=ssm_states[cache_indices].contiguous(),output_final_state=True,
++                use_qk_l2norm_in_kernel=True,safe_gate=True,lower_bound=lower_bound,cu_seqlens=query_start_loc)
++            ssm_states[cache_indices]=state.to(ssm_states.dtype)
++            return out
+         return chunk_kda(
+             q=q,
+             k=k,
+diff --git a/sglang/srt/layers/layernorm.py b/sglang/srt/layers/layernorm.py
+--- a/sglang/srt/layers/layernorm.py
++++ b/sglang/srt/layers/layernorm.py
+@@ -557,6 +557,70 @@ class RMSNorm(BaseFusedOp):
+         post_residual_addition: Optional[torch.Tensor] = None,
+         quant_linear: Optional[nn.Module] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
++        if (
++            getattr(self, "_opt4_emit_fp8_pair", False)
++            and x.dtype == torch.bfloat16
++            and x.ndim == 2
++            and x.shape[-1] == 4096
++            and x.is_contiguous()
++            and x.numel()
++            and self.variance_size_override is None
++            and not is_batch_invariant_mode_enabled()
++            and (residual is None or (residual.dtype == torch.bfloat16 and residual.is_contiguous()))
++        ):
++            import os as _os_opt4
++            if _os_opt4.environ.get("SGLANG_OPT_FUSED_ADD_NORM_QUANT", "1") == "1":
++                from sglang.kernels.ops.quantization.fused_add_rmsnorm_fp8_quant import (
++                    fused_add_rmsnorm_fp8_quant,
++                )
++                _res_in = residual
++                if _res_in is not None and post_residual_addition is not None:
++                    _res_in = _res_in + post_residual_addition
++                _force_ue8m0 = getattr(self, "_opt4_force_ue8m0", False)
++                _use_ue8m0 = True if _force_ue8m0 else (x.shape[0] >= 32)
++                _small_m = 1 <= x.shape[0] < 32 and (x.shape[0] % 4 == 0)
++                if _small_m and not _force_ue8m0:
++                    y_bf16, fp8_pair, res_out = fused_add_rmsnorm_fp8_quant(
++                        x,
++                        self.weight,
++                        self.variance_epsilon,
++                        residual=_res_in,
++                        return_bf16=True,
++                        inplace_residual=False,
++                        scale_ue8m0=False,
++                        col_major_scale=True,
++                    )
++                    self.__dict__["_opt4_last"] = (y_bf16, fp8_pair, fp8_pair)
++                elif _small_m and _force_ue8m0:
++                    y_bf16, fp8_pair, res_out, fp8_pair_col = fused_add_rmsnorm_fp8_quant(
++                        x,
++                        self.weight,
++                        self.variance_epsilon,
++                        residual=_res_in,
++                        return_bf16=True,
++                        inplace_residual=False,
++                        scale_ue8m0=True,
++                        return_col_major_scale=True,
++                    )
++                    self.__dict__["_opt4_last"] = (y_bf16, fp8_pair, fp8_pair_col)
++                else:
++                    y_bf16, fp8_pair, res_out = fused_add_rmsnorm_fp8_quant(
++                        x,
++                        self.weight,
++                        self.variance_epsilon,
++                        residual=_res_in,
++                        return_bf16=True,
++                        inplace_residual=False,
++                        scale_ue8m0=_use_ue8m0,
++                    )
++                    self.__dict__["_opt4_last"] = (y_bf16, fp8_pair, fp8_pair)
++                return (y_bf16, res_out) if _res_in is not None else y_bf16
++
++        if residual is not None and x.dtype == residual.dtype == torch.bfloat16 and x.numel():
++            if post_residual_addition is not None:
++                residual = residual + post_residual_addition
++            summed = x + residual
++            return self.forward_cuda(summed, quant_linear=quant_linear), summed
+         if quant_linear is None:
+             quant_linear = self._quant_linear
+         if x.numel() == 0:
+diff --git a/sglang/srt/layers/moe/ep_moe/layer.py b/sglang/srt/layers/moe/ep_moe/layer.py
+--- a/sglang/srt/layers/moe/ep_moe/layer.py
++++ b/sglang/srt/layers/moe/ep_moe/layer.py
+@@ -206,6 +206,7 @@ class DeepEPMoE(FusedMoE):
+         self,
+         hidden_states: torch.Tensor,
+         topk_output: TopKOutput,
++        pre_quant_input=None,
+     ):
+         # DeepEP NORMAL mode is not capturable; run it as an eager node.
+         if is_in_breakable_cuda_graph():
+@@ -233,22 +234,26 @@ class DeepEPMoE(FusedMoE):
+                 self.layer_id,
+             )
+         else:
+-            return self.forward_impl(hidden_states, topk_output)
++            return self.forward_impl(hidden_states, topk_output, pre_quant_input=pre_quant_input)
+
+     def forward_impl(
+         self,
+         hidden_states: torch.Tensor,
+         topk_output: TopKOutput,
++        pre_quant_input=None,
+     ):
+
+         if self.deprecate_flag:
+             return super().forward_impl(
+                 hidden_states,
+                 topk_output,
++                pre_quant_input=pre_quant_input,
+             )
+
+-        dispatch_output = self.dispatcher.dispatch(
+-            hidden_states=hidden_states, topk_output=topk_output
++        dispatch_output = self._dispatch_with_pre_quant(
++            hidden_states=hidden_states,
++            topk_output=topk_output,
++            pre_quant_input=pre_quant_input,
+         )
+         combine_input = self.run_moe_core(dispatch_output)
+         return self.dispatcher.combine(combine_input=combine_input)
+diff --git a/sglang/srt/layers/moe/moe_runner/triton.py b/sglang/srt/layers/moe/moe_runner/triton.py
+--- a/sglang/srt/layers/moe/moe_runner/triton.py
++++ b/sglang/srt/layers/moe/moe_runner/triton.py
+@@ -263,6 +263,7 @@ def fused_experts_none_to_triton(
+             a1_q=a1_q,
+             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
+             w2_block_shape=quant_info.w2_block_shape,
++            local_expert_mapping=dispatch_output.deferred_local_expert_mapping,
+         )
+
+     return StandardCombineInput(
+@@ -312,6 +313,8 @@ def pre_permute_standard_to_triton(
+         per_channel_quant=quant_info.per_channel_quant,
+         block_shape=quant_info.block_shape,
+         w2_block_shape=quant_info.w2_block_shape,
++        local_expert_mapping=dispatch_output.deferred_local_expert_mapping,
++        remapped_topk_ids_out=(_rmp := []),
+     )
+
+     running_state["config"] = config
+@@ -322,7 +325,7 @@ def pre_permute_standard_to_triton(
+     return TritonRunnerInput(
+         hidden_states=hidden_states,
+         topk_weights=topk_output.topk_weights,
+-        topk_ids=topk_output.topk_ids,
++        topk_ids=_rmp[0] if _rmp else topk_output.topk_ids,
+         sorted_token_ids=sorted_token_ids,
+         expert_ids=expert_ids,
+         num_tokens_post_padded=num_tokens_post_padded,
+diff --git a/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128].json b/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128].json
+new file mode 100644
+--- /dev/null
++++ b/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128].json
+@@ -0,0 +1,114 @@
++{
++    "1": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "2": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 4
++    },
++    "4": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 4
++    },
++    "8": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "16": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "24": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "32": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 4
++    },
++    "64": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "128": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "256": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 8,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "512": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 8,
++        "num_stages": 3
++    },
++    "1024": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 8,
++        "num_stages": 3
++    },
++    "2048": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 8,
++        "num_warps": 8,
++        "num_stages": 3
++    },
++    "4096": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 4
++    }
++}
+\ No newline at end of file
+diff --git a/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128]_down.json b/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128]_down.json
+new file mode 100644
+--- /dev/null
++++ b/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=1280,device_name=NVIDIA_H100_80GB_HBM3,dtype=fp8_w8a8,block_shape=[128, 128]_down.json
+@@ -0,0 +1,114 @@
++{
++    "1": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 32,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "2": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "4": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "8": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "16": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "24": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 8,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "32": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "64": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "128": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 4
++    },
++    "256": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "512": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "1024": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    },
++    "2048": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 8,
++        "num_warps": 4,
++        "num_stages": 4
++    },
++    "4096": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 32,
++        "num_warps": 4,
++        "num_stages": 3
++    }
++}
+\ No newline at end of file
+diff --git a/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+--- a/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
++++ b/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+
+ import functools
++import os
+ import logging
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+@@ -15,6 +16,10 @@ import torch.nn.functional as F
+ import triton.language as tl
+
+ from sglang.kernels.jit.utils import is_arch_support_pdl
++import os as _os_opt1
++from sglang.kernels.ops.activation.silu_and_mul_group_quant_fp8 import (
++    silu_and_mul_group_quant_fp8,
++)
+ from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
+     silu_and_mul_block_quant_two_group,
+ )
+@@ -200,6 +205,7 @@ def inplace_fused_experts(
+     a1_q: Optional[torch.Tensor] = None,
+     fuse_swiglu_interleaved: bool = False,
+     w2_block_shape: Optional[List[int]] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
+ ) -> None:
+     fused_experts_impl(
+         hidden_states,
+@@ -235,6 +241,7 @@ def inplace_fused_experts(
+         a1_q=a1_q,
+         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+         w2_block_shape=w2_block_shape,
++        local_expert_mapping=local_expert_mapping,
+     )
+
+
+@@ -273,6 +280,7 @@ def outplace_fused_experts(
+     fuse_swiglu_interleaved: bool = False,
+     no_combine_keep_router_weight: bool = False,
+     w2_block_shape: Optional[List[int]] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+     return fused_experts_impl(
+         hidden_states,
+@@ -309,6 +317,7 @@ def outplace_fused_experts(
+         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+         no_combine_keep_router_weight=no_combine_keep_router_weight,
+         w2_block_shape=w2_block_shape,
++        local_expert_mapping=local_expert_mapping,
+     )
+
+
+@@ -335,6 +344,7 @@ def fused_experts(
+     a1_q: Optional[torch.Tensor] = None,
+     fuse_swiglu_interleaved: bool = False,
+     w2_block_shape: Optional[List[int]] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
+ ):
+     topk_weights, topk_ids, _ = topk_output
+     filter_expert = (
+@@ -375,6 +385,7 @@ def fused_experts(
+             a1_q=a1_q,
+             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+             w2_block_shape=w2_block_shape,
++            local_expert_mapping=local_expert_mapping,
+         )
+         return hidden_states
+     else:
+@@ -412,6 +423,7 @@ def fused_experts(
+             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
+             w2_block_shape=w2_block_shape,
++            local_expert_mapping=local_expert_mapping,
+         )
+
+
+@@ -466,6 +478,8 @@ def _prepare_fused_moe_run(
+     per_channel_quant: bool,
+     block_shape: Optional[List[int]],
+     w2_block_shape: Optional[List[int]] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
++    remapped_topk_ids_out: Optional[List[torch.Tensor]] = None,
+ ):
+     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
+
+@@ -529,9 +543,27 @@ def _prepare_fused_moe_run(
+             "Down MoE TMA is enabled (USE_TMA=true in the down-projection config)."
+         )
+
+-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+-        topk_ids, config["BLOCK_SIZE_M"], E
+-    )
++    if (
++        local_expert_mapping is not None
++        and _is_cuda
++        and topk_ids.numel() <= 128
++        and E + 1 > 64
++    ):
++        from sglang.kernels.ops.moe.moe_remap_align import remap_and_moe_align_small_numel
++        topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded = remap_and_moe_align_small_numel(
++            topk_ids, local_expert_mapping, E, config["BLOCK_SIZE_M"]
++        )
++        if remapped_topk_ids_out is not None:
++            remapped_topk_ids_out.append(topk_ids)
++    else:
++        if local_expert_mapping is not None:
++            from sglang.kernels.ops.moe.moe_remap_align import map_topk_ids_to_local_experts_triton
++            topk_ids = map_topk_ids_to_local_experts_triton(topk_ids, local_expert_mapping)
++            if remapped_topk_ids_out is not None:
++                remapped_topk_ids_out.append(topk_ids)
++        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
++            topk_ids, config["BLOCK_SIZE_M"], E
++        )
+
+     return (
+         config,
+@@ -756,10 +788,32 @@ def _fused_moe_kernel_sequence(
+         and 128 < N // 2 < 256
+         and (N // 2) % 16 == 0
+     )
++    _down_blk_opt1 = w2_block_shape or block_shape
++    use_fused_act_quant_fp8 = (
++        _os_opt1.environ.get("SGLANG_OPT_FUSED_MOE_ACT_QUANT", "1") == "1"
++        and not is_batch_invariant_mode_enabled()
++        and not use_native_fused_fp8_tail
++        and not fuse_swiglu_interleaved
++        and not down_moe_use_tma
++        and activation == "silu"
++        and is_gated
++        and gemm1_alpha is None
++        and gemm1_limit is None
++        and _is_cuda
++        and hidden_states.dtype in (torch.bfloat16, torch.float16)
++        and use_fp8_w8a8
++        and _down_blk_opt1 is not None
++        and len(_down_blk_opt1) == 2
++        and _down_blk_opt1[1] == 128
++        and a2_scale is None
++        and hooks is None
++        and (N // 2) >= 128
++        and (N // 2) % 128 == 0
++    )
+     if not fuse_swiglu_interleaved:
+         intermediate_cache2 = (
+             None
+-            if use_native_fused_fp8_tail
++            if (use_native_fused_fp8_tail or use_fused_act_quant_fp8)
+             else torch.empty(
+                 (total_tokens, N // 2),
+                 device=hidden_states.device,
+@@ -807,6 +861,15 @@ def _fused_moe_kernel_sequence(
+                     gemm1_alpha,
+                     gemm1_limit,
+                 )
++        elif use_fused_act_quant_fp8:
++            intermediate_cache2, a2_scale = silu_and_mul_group_quant_fp8(
++                intermediate_cache1.view(-1, N),
++                _down_blk_opt1[1],
++                expert_ids=topk_ids.view(-1) if filter_expert else None,
++                expert_step=1,
++                swiglu_limit=swiglu_limit,
++                scale_ue8m0=True,
++            )
+         elif use_native_fused_fp8_tail:
+             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
+                 intermediate_cache1.view(-1, N),
+@@ -870,9 +933,11 @@ def _fused_moe_kernel_sequence(
+                     swiglu_limit=swiglu_limit_for_triton,
+                 )
+         elif _is_cuda or _is_hip or _is_xpu:
+-            silu_and_mul(
+-                intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
+-            )
++            if not filter_expert and _is_cuda:
++                gate,up=intermediate_cache1.view(-1,N).chunk(2,dim=-1)
++                torch.mul(torch.nn.functional.silu(gate),up,out=intermediate_cache2.view_as(gate))
++            else:
++                silu_and_mul(intermediate_cache1.view(-1,N),intermediate_cache2,**row_filter)
+         elif _is_musa:
+             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
+         else:
+@@ -1172,6 +1237,7 @@ def fused_experts_impl(
+     defer_sum: bool = False,
+     no_combine_keep_router_weight: bool = False,
+     w2_block_shape: Optional[List[int]] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
+ ):
+     padded_size = padding_size
+     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
+@@ -1190,6 +1256,82 @@ def fused_experts_impl(
+     assert w2.is_contiguous(), "Expert weights2 must be contiguous"
+     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
+
++    _chunk_size = int(os.environ.get("SGLANG_FUSED_MOE_CHUNK_SIZE", "1024"))
++    if (
++        _chunk_size > 0
++        and hidden_states.shape[0] > _chunk_size
++        and not no_combine
++        and not defer_sum
++    ):
++        num_tokens_total = hidden_states.shape[0]
++        if inplace:
++            out = hidden_states
++        else:
++            with use_symmetric_memory(
++                get_parallel().tp_group, disabled=not is_allocation_symmetric()
++            ):
++                out = torch.empty_like(hidden_states)
++        for start in range(0, num_tokens_total, _chunk_size):
++            end = min(start + _chunk_size, num_tokens_total)
++            chunk_out = fused_experts_impl(
++                hidden_states[start:end],
++                w1,
++                w2,
++                topk_weights[start:end],
++                topk_ids[start:end],
++                b1=b1,
++                b2=b2,
++                inplace=inplace,
++                activation=activation,
++                is_gated=is_gated,
++                apply_router_weight_on_input=apply_router_weight_on_input,
++                use_fp8_w8a8=use_fp8_w8a8,
++                use_int8_w8a8=use_int8_w8a8,
++                use_int8_w8a16=use_int8_w8a16,
++                use_int4_w4a16=use_int4_w4a16,
++                per_channel_quant=per_channel_quant,
++                w1_scale=w1_scale,
++                w2_scale=w2_scale,
++                w1_zp=w1_zp,
++                w2_zp=w2_zp,
++                a1_scale=(
++                    a1_scale[start:end]
++                    if (
++                        a1_scale is not None
++                        and a1_scale.ndim >= 1
++                        and a1_scale.shape[0] >= num_tokens_total
++                    )
++                    else a1_scale
++                ),
++                a2_scale=(
++                    a2_scale[start:end]
++                    if (
++                        a2_scale is not None
++                        and a2_scale.ndim >= 1
++                        and a2_scale.shape[0] >= num_tokens_total
++                    )
++                    else a2_scale
++                ),
++                block_shape=block_shape,
++                no_combine=False,
++                routed_scaling_factor=routed_scaling_factor,
++                gemm1_alpha=gemm1_alpha,
++                gemm1_limit=gemm1_limit,
++                filter_expert=filter_expert,
++                swiglu_limit=swiglu_limit,
++                gate_up_interleaved=gate_up_interleaved,
++                a1_q=a1_q[start:end] if a1_q is not None else None,
++                fuse_swiglu_interleaved=fuse_swiglu_interleaved,
++                defer_sum=False,
++                no_combine_keep_router_weight=no_combine_keep_router_weight,
++                w2_block_shape=w2_block_shape,
++                local_expert_mapping=local_expert_mapping,
++            )
++            if not inplace:
++                out[start:end].copy_(chunk_out)
++        return out
++
++    _remapped_box: List[torch.Tensor] = []
+     (
+         config,
+         down_config,
+@@ -1210,7 +1352,11 @@ def fused_experts_impl(
+         per_channel_quant=per_channel_quant,
+         block_shape=block_shape,
+         w2_block_shape=w2_block_shape,
++        local_expert_mapping=local_expert_mapping,
++        remapped_topk_ids_out=_remapped_box,
+     )
++    if _remapped_box:
++        topk_ids = _remapped_box[0]
+
+     return _fused_moe_kernel_sequence(
+         hidden_states,
+diff --git a/sglang/srt/layers/moe/token_dispatcher/standard.py b/sglang/srt/layers/moe/token_dispatcher/standard.py
+--- a/sglang/srt/layers/moe/token_dispatcher/standard.py
++++ b/sglang/srt/layers/moe/token_dispatcher/standard.py
+@@ -66,6 +66,7 @@ class StandardDispatchOutput(NamedTuple):
+     # either a (q, scale) pair (per-token-group-128 fp8, q rows padded to a
+     # multiple of 4) or an ``Mxfp8RoutedInputPreQuant``.
+     hidden_states_pre_quant: Optional[Tuple] = None
++    deferred_local_expert_mapping: Optional[torch.Tensor] = None
+
+     @property
+     def format(self) -> DispatchOutputFormat:
+@@ -88,10 +89,23 @@ class StandardCombineInput(NamedTuple):
+ assert isinstance(StandardCombineInput, CombineInput)
+
+
++import os as _os_opt3
++from sglang.kernels.ops.moe.moe_remap_align import (
++    SMALL_NUMEL_LIMIT as _OPT3_SMALL_NUMEL_LIMIT,
++    map_topk_ids_to_local_experts_triton,
++)
++
++
+ def _map_topk_ids_to_local_experts(
+     topk_ids: torch.Tensor, local_expert_mapping: torch.Tensor
+ ) -> torch.Tensor:
+     """Map global expert ids while preserving the ``-1`` drop sentinel."""
++    if (
++        _os_opt3.environ.get("SGLANG_OPT_FUSED_MOE_ALIGN_GLUE", "1") == "1"
++        and topk_ids.is_cuda
++        and local_expert_mapping.is_cuda
++    ):
++        return map_topk_ids_to_local_experts_triton(topk_ids, local_expert_mapping)
+     return torch.where(
+         topk_ids < 0,
+         -1,
+@@ -272,15 +286,24 @@ class StandardDispatcher(BaseDispatcher):
+                 )
+             elif not self.use_aiter_moe_runner:
+                 if TopKOutputChecker.format_is_standard(topk_output):
++                    _can_defer = (
++                        _os_opt3.environ.get("SGLANG_OPT_FUSED_MOE_ALIGN_GLUE", "1") == "1"
++                        and self.runner_backend is not None
++                        and self.runner_backend.is_triton()
++                        and topk_output.topk_ids.is_cuda
++                        and topk_output.topk_ids.numel() <= _OPT3_SMALL_NUMEL_LIMIT
++                        and not (_MASK_DP_PAD_MOE and is_dp_max_padding())
++                    )
++                    if _can_defer:
++                        return StandardDispatchOutput(
++                            hidden_states=hidden_states,
++                            hidden_states_scale=hidden_states_scale,
++                            topk_output=topk_output,
++                            deferred_local_expert_mapping=self.local_expert_mapping,
++                        )
+                     topk_ids_local = _map_topk_ids_to_local_experts(
+                         topk_output.topk_ids, self.local_expert_mapping
+                     )
+-                    # Drop dp-attention MAX_LEN pad rows from the dispatch:
+-                    # pad rows carry stale hidden through the router and
+-                    # their expert outputs are discarded downstream — pure
+-                    # wasted compute (and a masked-grouped-GEMM workspace
+-                    # blow-up when they collide on the same top-k). -1 is the
+-                    # drop sentinel both the triton and deep_gemm runners honor.
+                     if _MASK_DP_PAD_MOE and is_dp_max_padding():
+                         mask_dp_pad_moe_topk_ids(topk_ids_local)
+                     topk_output = topk_output._replace(topk_ids=topk_ids_local)
+diff --git a/sglang/srt/layers/quantization/fp8.py b/sglang/srt/layers/quantization/fp8.py
+--- a/sglang/srt/layers/quantization/fp8.py
++++ b/sglang/srt/layers/quantization/fp8.py
+@@ -874,6 +874,22 @@ class Fp8LinearMethod(LinearMethodBase):
+             )
+             return
+         else:
++            assert get_platform().is_sm90 and list(self.weight_block_size)==[128,128]
++            w=layer.weight.data
++            s=layer.weight_scale_inv.data
++            assert w.dtype == torch.float8_e4m3fn and s.dtype == torch.float32
++            m,k=w.shape
++            nm,nk=(m+127)//128,(k+127)//128
++            assert s.shape==(nm,nk),(w.shape,s.shape)
++            a=w.float()
++            if m%128 or k%128:
++                a=torch.nn.functional.pad(a,(0,128*nk-k,0,128*nm-m))
++            blocks=a.view(nm,128,nk,128)
++            x=blocks.float()*s[:,None,:,None]
++            sc=(x.abs().amax((1,3)).clamp_min(1e-4)/448.0).log2().ceil().exp2()
++            w.copy_((x*sc.reciprocal()[:,None,:,None]).reshape_as(a)[:m,:k].to(w.dtype))
++            s.copy_(sc)
++            del a,x,blocks,w,s,sc
+             # Requantize block scales to UE8M0 when DeepGEMM is the active runner.
+             requant_block_scale_ue8m0_for_deepgemm(
+                 layer.weight,
+diff --git a/sglang/srt/layers/quantization/fp8_utils.py b/sglang/srt/layers/quantization/fp8_utils.py
+--- a/sglang/srt/layers/quantization/fp8_utils.py
++++ b/sglang/srt/layers/quantization/fp8_utils.py
+@@ -825,6 +825,8 @@ def dispatch_w8a8_block_fp8_linear(
+             )
+         return partial(triton_w8a8_block_fp8_linear, act_scale_ue8m0=act_scale_ue8m0)
+
++    if weight_block_size is not None and list(weight_block_size)==[128,128]:
++        return _dispatch_explicit_backend(type(backend).FLASHINFER_DEEPGEMM)
+     # Handle explicit backend selection via --fp8-gemm-backend
+     if not backend.is_auto():
+         linear = _dispatch_explicit_backend(backend)
+@@ -1580,7 +1582,50 @@ def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
+     # runner selection: allocating `list(block_size)` here shows up on the eager
+     # decode path.
+     block_n, block_k = block_size
+-    if input_scale is not None or block_k != 128 or block_n not in (1, 128):
++    if input_scale is not None:
++        input_2d = input.view(-1, input.shape[-1])
++        m_dim, k_dim = input_2d.shape
++        if (
++            input.dtype == torch.float8_e4m3fn
++            and input_scale.dtype == torch.float32
++            and weight_scale.dtype == torch.float32
++            and block_k == 128
++            and block_n in (1, 128)
++            and 1 <= m_dim < 32
++            and m_dim % 4 == 0
++            and weight.shape[0] % 64 == 0
++            and weight.shape[1] % 128 == 0
++            and k_dim == weight.shape[1]
++        ):
++            k_blocks = k_dim // 128
++            if m_dim == 1 or k_blocks == 1:
++                xs_col = input_scale.reshape(k_blocks, m_dim).contiguous()
++            elif input_scale.stride(0) == 1 and input_scale.stride(1) == m_dim:
++                xs_col = input_scale.t()
++            else:
++                xs_col = input_scale.t().contiguous()
++            output_shape = [*input.shape[:-1], weight.shape[0]]
++            output = fp8_blockscale_gemm_sm90(
++                input_2d,
++                weight,
++                input_scale=xs_col,
++                weight_scale=weight_scale,
++                out_dtype=torch.bfloat16,
++            )
++            if bias is not None:
++                output += bias
++            return output.view(*output_shape)
++        if input_scale.ndim == 2 and not input_scale.is_contiguous():
++            input_scale = input_scale.contiguous()
++        if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
++            return deepgemm_w8a8_block_fp8_linear_with_fallback(
++                input, weight, block_size, weight_scale, input_scale, bias
++            )
++        return triton_w8a8_block_fp8_linear(
++            input, weight, block_size, weight_scale, input_scale, bias
++        )
++
++    if block_k != 128 or block_n not in (1, 128):
+         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+             return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                 input, weight, block_size, weight_scale, input_scale, bias
+@@ -1986,7 +2031,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
+     input_2d = input.view(-1, input.shape[-1])
+     output_shape = [*input.shape[:-1], weight.shape[0]]
+
+-    if get_platform().is_sm90 and act_scale_ue8m0:
++    if get_platform().is_sm90 and list(block_size)==[128,128]:
+         # Keep the checkpoint's power-of-two activation quantization. SM90
+         # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
+         q_input, x_scale = sglang_per_token_group_quant_fp8(
+diff --git a/sglang/srt/managers/io_struct.py b/sglang/srt/managers/io_struct.py
+--- a/sglang/srt/managers/io_struct.py
++++ b/sglang/srt/managers/io_struct.py
+@@ -487,6 +487,8 @@ class GenerateReqInput:
+             ValueError: If inputs are not properly specified (e.g., none or all of
+                        text, input_ids, input_embeds are provided)
+         """
++        from steering_settings import native
++        self.sampling_params = native(self.sampling_params)
+         self._validate_inputs()
+         self._determine_batch_size()
+         if self.session_id is not None and self.session_params is not None:
+diff --git a/sglang/srt/managers/schedule_batch.py b/sglang/srt/managers/schedule_batch.py
+--- a/sglang/srt/managers/schedule_batch.py
++++ b/sglang/srt/managers/schedule_batch.py
+@@ -1252,6 +1252,12 @@ class Req(ReqDllmMixin):
+     def _compute_max_prefix_len(self, input_len: int) -> int:
+         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
+         max_prefix_len = input_len - 1
++        flags = self.sampling_params.custom_params
++        if isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            limit = len(self.origin_input_ids) - 1
++            if flags["_steering_phase"] == "answer":
++                limit = min(limit, int(flags["_steering_limit"]))
++            max_prefix_len = min(max_prefix_len, (limit // 4096) * 4096)
+         if (
+             self.dllm_config is not None
+             and self.dllm_config.requires_separate_context_encoding
+diff --git a/sglang/srt/managers/schedule_policy.py b/sglang/srt/managers/schedule_policy.py
+--- a/sglang/srt/managers/schedule_policy.py
++++ b/sglang/srt/managers/schedule_policy.py
+@@ -2327,6 +2327,15 @@ class PrefillAdder:
+             chunk_limit -= replay_len
+             if chunk_limit <= 0:
+                 return AddReqResult.OTHER
++        flags = req.sampling_params.custom_params
++        if (
++            self.can_run_list
++            and isinstance(flags, dict)
++            and flags.get("_steering_phase") == "think"
++            and extend_len > 4096
++            and prefix_len % 4096 == 0
++        ):
++            truncation_align_size = math.lcm(truncation_align_size or 1, 4096)
+         can_admit, chunk_tokens_limit = self._check_prefill_budget(
+             req,
+             extend_input_len=extend_len,
+diff --git a/sglang/srt/managers/scheduler_components/request_retirer.py b/sglang/srt/managers/scheduler_components/request_retirer.py
+--- a/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -95,6 +95,9 @@ class RequestRetirer:
+         """Give back what an ended request holds; the caller finishes and streams it."""
+         _leave_owner_list(req)
+         record_exit(req, "release")
++        import steering_runtime
++        if steering_runtime.runtime is not None and req.output_ids:
++            steering_runtime.runtime.receipt(req)
+         if self.release_observer is not None:
+             self.release_observer(req)
+         self.penalty_status_pool.free(req)
+diff --git a/sglang/srt/managers/tokenizer_manager.py b/sglang/srt/managers/tokenizer_manager.py
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -1122,7 +1122,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     tokenized_obj = await self._tokenize_one_request(obj)
+                     state = self.rid_to_state[obj.rid]
+                     if obj.return_prompt_token_ids:
+-                        state.prompt_token_ids = list(tokenized_obj.input_ids)
++                        from retention import prompt_snapshot
++                        _cp = obj.sampling_params.get("custom_params") if isinstance(obj.sampling_params, dict) else None
++                        _ids = tokenized_obj.input_ids
++                        if (isinstance(_cp, dict) and _cp.get("_steering_phase") == "think"
++                                and type(_ids) is array and _ids.typecode == "q" and len(_ids) >= 4096):
++                            state.prompt_token_ids = _ids[:]
++                        else:
++                            state.prompt_token_ids = prompt_snapshot(_ids, obj.input_ids)
+                     await self._send_one_request(tokenized_obj)
+                     if obj.input_ids is not None and not self._reads_input_ids_late():
+                         obj.input_ids = None
+@@ -1830,8 +1837,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         token_type_ids: Optional[List[int]] = None,
+     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
+         """Create a tokenized request object from common parameters."""
++        from retention import scheduler_ids
+         input_ids_arr: Optional[array[int]] = (
+-            array("q", input_ids) if input_ids is not None else None
++            scheduler_ids(input_ids) if input_ids is not None else None
+         )
+         # Parse sampling parameters
+         # Note: if there are preferred sampling params, we use them if they are not
+diff --git a/sglang/srt/mem_cache/unified_cache/components/mamba.py b/sglang/srt/mem_cache/unified_cache/components/mamba.py
+--- a/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -965,6 +965,11 @@ class MambaComponent(TreeComponent):
+         its branching point or, on a PD prefill worker, once its prompt is complete.
+         A sliding-window tree keeps every chunk: prefill frees window rows only
+         behind a checkpoint the tree takes."""
++        flags = req.sampling_params.custom_params
++        if isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            end = ((len(req.origin_input_ids) - 1) // 4096) * 4096
++            return not (flags["_steering_phase"] == "think" and end > 0
++                        and checkpoint_len == end and token_ids_len == end)
+         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
+             return False
+         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
+@@ -998,6 +1003,9 @@ class MambaComponent(TreeComponent):
+                 storage, sub_pool = self._state()
+                 cache_len -= storage.settle_replay(sub_pool, req.kv.mamba_pool_idx)
+
++        flags = req.sampling_params.custom_params
++        if is_finished and isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            return 0
+         if is_finished:
+             if cache_len is None:
+                 cache_len = 0
+diff --git a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -1460,6 +1460,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+                                     tp_group=get_parallel().tp_group,
+                                 ) as forward,
+                             ):
++                                if self.capture_forward_mode.is_target_verify() and not self.model_runner.is_draft_worker:
++                                    import steering_runtime
++                                    steering_runtime.install()
++                                    if variant_label is not None:
++                                        raise RuntimeError("Recheck reference graph requires no LoRA")
++                                    steering_runtime.capture_reference=True
++                                    try:
++                                        self.capture_one_shape(bs,forward,"rc_vanilla",attention_variant)
++                                    finally:
++                                        steering_runtime.capture_reference=False
+                                 self.capture_one_shape(
+                                     bs,
+                                     forward,
+@@ -2193,7 +2203,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
+                 self._publish_read_done(in_graph=False)
+
+-            output = self.backend.replay(self._replay_graph_key, forward_batch)
++            rc_key=self._replay_graph_key
++            if self.capture_forward_mode.is_target_verify() and not self.model_runner.is_draft_worker:
++                import steering_runtime
++                rc=steering_runtime.runtime
++                if rc.clean:
++                    rc_key=dataclasses.replace(rc_key,variant_label="rc_vanilla")
++                if rc.rank==0 and rc.clean not in rc.reported:
++                    print("Recheck graph replay:", "stock" if rc.clean else "active", flush=True)
++                    rc.reported.add(rc.clean)
++            output = self.backend.replay(rc_key, forward_batch)
+
+             if shared_read_ends is SharedReadEnds.IN_REPLAY:
+                 self._publish_read_done(in_graph=True)
+diff --git a/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py b/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+--- a/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
++++ b/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py
+@@ -216,6 +216,9 @@ class FullCudaGraphBackend(BaseGraphBackend):
+             )
+         else:
+             graph_ctx = self._device_module.graph
++            from chunk_overlap import target_graph
++
++            graph, graph_ctx = target_graph(self._cuda_graph_runner, graph, graph_ctx)
+
+         with (
+             graph_pool_capture_scope(),
+diff --git a/sglang/srt/models/bailing_mm_v3.py b/sglang/srt/models/bailing_mm_v3.py
+--- a/sglang/srt/models/bailing_mm_v3.py
++++ b/sglang/srt/models/bailing_mm_v3.py
+@@ -110,7 +110,8 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
+
+         if config.vision_config is None:
+             raise ValueError("BailingMoeV3VL requires vision_config")
+-        self._build_mm_encoders = self.pp_group.is_first_rank
++        from sglang.srt.runtime_context import get_server_args
++        self._build_mm_encoders = self.pp_group.is_first_rank and not get_server_args().disable_multimodal
+         if self._build_mm_encoders:
+             self.visual = Qwen3VLMoeVisionModel(
+                 config.vision_config,
+@@ -378,5 +379,13 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
+         )
+         return set(loaded_text) | loaded_non_text
+
++    def precompile_kernels_after_loading(self) -> None:
++        import os as _os_car
++        if _os_car.environ.get("SGLANG_OPT_CUSTOM_AR_FUSION", "0") == "1":
++            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
++                register_fused_all_reduce_comm,
++            )
++            register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
++
+
+ EntryClass = [BailingMoeV3VLForConditionalGeneration]
+diff --git a/sglang/srt/models/bailing_moe_v3.py b/sglang/srt/models/bailing_moe_v3.py
+--- a/sglang/srt/models/bailing_moe_v3.py
++++ b/sglang/srt/models/bailing_moe_v3.py
+@@ -391,6 +391,8 @@ def _reject_unverified_ue8m0_deep_gemm(
+         )
+
+
++import steering_runtime as _rc
++
+ class BailingMLP(nn.Module):
+     def __init__(
+         self,
+@@ -470,33 +472,96 @@ class BailingMLP(nn.Module):
+         x,
+         forward_batch: Optional[ForwardBatch] = None,
+     ):
++        _pq = self.__dict__.pop("_opt4_pre_quant", None)
++        if (
++            _pq is not None
++            and not isinstance(x, tuple)
++            and getattr(getattr(self.gate_up_proj, "quant_method", None), "block_quant", False)
++            and list(getattr(self.gate_up_proj.quant_method, "weight_block_size", [])) == [128, 128]
++        ):
++            x = _pq
+         x, _ = self.gate_up_proj(x)
+
++        _rc_active = getattr(self, "_rc_active", False)
++        _dp_qm = getattr(self.down_proj, "quant_method", None)
++        _can_fuse_fp8_down = (
++            not _rc_active
++            and self.swiglu_limit is None
++            and x.is_cuda
++            and x.dtype == torch.bfloat16
++            and x.is_contiguous()
++            and getattr(_dp_qm, "block_quant", False)
++            and list(getattr(_dp_qm, "weight_block_size", [])) == [128, 128]
++        )
+         if self.padded_size_per_partition is not None:
+-            gate_padded = x[..., : self.padded_size_per_partition]
+-            up_padded = x[..., self.padded_size_per_partition :]
+-
+-            gate_effective = gate_padded[..., : self.effective_size_per_partition]
+-            up_effective = up_padded[..., : self.effective_size_per_partition]
+-
+-            if self.swiglu_limit is not None:
+-                x = F.silu(gate_effective).clamp(
+-                    max=self.swiglu_limit
+-                ) * up_effective.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
++            if (
++                self.swiglu_limit is None
++                and x.is_cuda
++                and x.dtype == torch.bfloat16
++                and x.is_contiguous()
++                and self.padded_size_per_partition % 128 == 0
++            ):
++                from sglang.kernels.ops.activation.bailing_padded_swiglu import (
++                    padded_silu_and_mul_bf16,
++                    padded_silu_and_mul_fp8_quant,
++                )
++                if _can_fuse_fp8_down:
++                    _m_tok = x.numel() // x.shape[-1]
++                    _small_m = 1 <= _m_tok < 32 and (_m_tok % 4 == 0)
++                    x = padded_silu_and_mul_fp8_quant(
++                        x,
++                        self.padded_size_per_partition,
++                        self.effective_size_per_partition,
++                        scale_ue8m0=not _small_m,
++                        col_major_scale=_small_m,
++                    )
++                    x, _ = self.down_proj(x)
++                    return x
++                x = padded_silu_and_mul_bf16(
++                    x, self.padded_size_per_partition, self.effective_size_per_partition
++                )
+             else:
+-                x = F.silu(gate_effective) * up_effective
+-
+-            x = F.pad(x, (0, self.pad_size_per_partition))
++                gate_padded = x[..., : self.padded_size_per_partition]
++                up_padded = x[..., self.padded_size_per_partition :]
++                gate_effective = gate_padded[..., : self.effective_size_per_partition]
++                up_effective = up_padded[..., : self.effective_size_per_partition]
++                if self.swiglu_limit is not None:
++                    x = F.silu(gate_effective).clamp(
++                        max=self.swiglu_limit
++                    ) * up_effective.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
++                else:
++                    x = F.silu(gate_effective) * up_effective
++                x = F.pad(x, (0, self.pad_size_per_partition))
+         else:
++            _half = x.shape[-1] // 2
++            if _can_fuse_fp8_down and _half % 128 == 0:
++                from sglang.kernels.ops.activation.bailing_padded_swiglu import (
++                    padded_silu_and_mul_fp8_quant,
++                )
++                _m_tok = x.numel() // x.shape[-1]
++                _small_m = 1 <= _m_tok < 32 and (_m_tok % 4 == 0)
++                x = padded_silu_and_mul_fp8_quant(
++                    x,
++                    _half,
++                    _half,
++                    scale_ue8m0=not _small_m,
++                    col_major_scale=_small_m,
++                )
++                x, _ = self.down_proj(x)
++                return x
+             if self.swiglu_limit is not None:
+                 d = x.shape[-1] // 2
+                 gate = F.silu(x[..., :d]).clamp(max=self.swiglu_limit)
+                 up = x[..., d:].clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+                 x = gate * up
+             else:
+-                x = self.act_fn(x)
++                left, right = x.chunk(2, dim=-1)
++                x = F.silu(left) * right
+
++        local_input = x
+         x, _ = self.down_proj(x)
++        if _rc_active:
++            _rc.runtime.correct(local_input, x)
+         return x
+
+
+@@ -720,7 +785,7 @@ class BailingMoE(nn.Module):
+             hidden_size=self.hidden_size,
+             intermediate_size=padded_intermediate_size or self.intermediate_size,
+             quant_config=quant_config,
+-            routed_scaling_factor=self.routed_scaling_factor,
++            routed_scaling_factor=1.0,
+             prefix=f"{prefix}.experts",
+             gemm1_clamp_limit=self.expert_swiglu_limit,
+         )
+@@ -763,7 +828,7 @@ class BailingMoE(nn.Module):
+             or ("sigmoid" if self.correction_bias is not None else "softmax"),
+             routed_scaling_factor=self.routed_scaling_factor,
+             apply_routed_scaling_factor_on_output=(
+-                self.experts.should_fuse_routed_scaling_factor_in_topk
++                True
+             ),
+             fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
+             is_fp4_experts=(
+@@ -817,6 +882,10 @@ class BailingMoE(nn.Module):
+         else:
+             self.shared_experts = None
+
++        if self.layer_id == 71:
++            if self.shared_experts is None or self.shared_experts.intermediate_size != 1280 or self.shared_experts.padded_size_per_partition != _rc.PADDED or self.shared_experts.effective_size_per_partition != _rc.CHANNELS or self._enable_a2a_moe:
++                raise RuntimeError("Expected a padded nonfused shared expert")
++
+     def load_fp8_tp_padded_weight(self, name, loaded_weight) -> Optional[str]:
+         if ".mlp." not in name:
+             return None
+@@ -917,6 +986,12 @@ class BailingMoE(nn.Module):
+         hidden_states: torch.Tensor,
+         forward_batch: Optional[ForwardBatch] = None,
+     ) -> torch.Tensor:
++        if self.layer_id == 71:
++            verify = (forward_batch is not None and forward_batch.forward_mode.is_target_verify()
++                      and not _rc.capture_reference and _rc.runtime is not None)
++            self.shared_experts._rc_active = verify
++            if verify:
++                _rc.runtime.observe(forward_batch)
+         if self._enable_a2a_moe:
+             return self.forward_deepep(hidden_states, forward_batch)
+         return self.forward_normal(hidden_states, forward_batch)
+@@ -1004,7 +1079,8 @@ class BailingMoE(nn.Module):
+             router_logits,
+             dynamic_expert_bias=dynamic_expert_bias,
+         )
+-        return self.experts(hidden_states, topk_output)
++        _pq = self.__dict__.get("_opt4_pre_quant", None)
++        return self.experts(hidden_states, topk_output, pre_quant_input=_pq)
+
+     def forward_normal_dual_stream(
+         self,
+@@ -1014,7 +1090,22 @@ class BailingMoE(nn.Module):
+         current_stream = torch.cuda.current_stream()
+         self.alt_stream.wait_stream(current_stream)
+
+-        shared_output = self._forward_shared_experts(hidden_states.clone())
++        _pq = self.__dict__.get("_opt4_pre_quant_col", None) or self.__dict__.get("_opt4_pre_quant", None)
++        _sh_qm = (
++            getattr(getattr(self.shared_experts, "gate_up_proj", None), "quant_method", None)
++            if self.shared_experts is not None
++            else None
++        )
++        if (
++            _pq is not None
++            and self.shared_experts is not None
++            and getattr(_sh_qm, "block_quant", False)
++            and list(getattr(_sh_qm, "weight_block_size", [])) == [128, 128]
++        ):
++            self.shared_experts.__dict__["_opt4_pre_quant"] = _pq
++            shared_output = self._forward_shared_experts(hidden_states)
++        else:
++            shared_output = self._forward_shared_experts(hidden_states.clone())
+
+         with torch.cuda.stream(self.alt_stream):
+             final_hidden_states = self._forward_router_experts(
+@@ -1317,18 +1408,33 @@ class BailingMoELinearDecoderLayer(nn.Module):
+         rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-5))
+         self.input_layernorm = RMSNorm(self.hidden_size, eps=rms_norm_eps)
+         self.post_attention_layernorm = RMSNorm(self.hidden_size, eps=rms_norm_eps)
+-
++        if self.attention_type == 0:
++            self.input_layernorm.__dict__["_opt4_emit_fp8_pair"] = True
++            self.input_layernorm.__dict__["_opt4_force_ue8m0"] = False
++        self.post_attention_layernorm.__dict__["_opt4_emit_fp8_pair"] = True
++        self.post_attention_layernorm.__dict__["_opt4_force_ue8m0"] = True
++
++        import os as _os_car
++        _car_opt = {}
++        self._use_custom_ar_fusion = False
++        if _os_car.environ.get("SGLANG_OPT_CUSTOM_AR_FUSION", "0") == "1" and self.layer_id != 71:
++            self._use_custom_ar_fusion = True
++            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
++                CustomAllReduceFusion,
++            )
++            _car_opt["fusions"] = CustomAllReduceFusion(
++                hidden_size=config.hidden_size,
++                defers_finalize=False,
++            )
++        _attn_opts = {
++            "qkv_latent_func": self.attention.prepare_qkv_latent
++            if self.attention_type == 1 and self.use_mla
++            else None,
++            **_car_opt,
++        }
+         self.attn_boundary, self.ffn_boundary = append_stages(
+-            (
+-                attn,
+-                self.input_layernorm,
+-                {
+-                    "qkv_latent_func": self.attention.prepare_qkv_latent
+-                    if self.attention_type == 1 and self.use_mla
+-                    else None
+-                },
+-            ),
+-            (ffn, self.post_attention_layernorm),
++            (attn, self.input_layernorm, _attn_opts),
++            (ffn, self.post_attention_layernorm, _car_opt),
+         )
+
+     @staticmethod
+@@ -1365,14 +1471,18 @@ class BailingMoELinearDecoderLayer(nn.Module):
+             capture_gathered=captured_last_layer_outputs,
+         )
+
++        _attn_ln_cache = self.input_layernorm.__dict__.pop("_opt4_last", None)
+         if not forward_batch.forward_mode.is_idle():
+             if self.attention_type == 0:
++                _attn_pq = _attn_ln_cache[1] if (_attn_ln_cache is not None and _attn_ln_cache[0] is hidden_states) else None
++                self.attention.__dict__["_opt4_pre_quant"] = _attn_pq
+                 hidden_states = self.attention(
+                     hidden_states=hidden_states,
+                     positions=positions,
+                     forward_batch=forward_batch,
+                     zero_allocator=zero_allocator,
+                 )
++                self.attention.__dict__.pop("_opt4_pre_quant", None)
+             elif self.use_mla:
+                 hidden_states = self.attention(
+                     positions=positions,
+@@ -1390,16 +1500,41 @@ class BailingMoELinearDecoderLayer(nn.Module):
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+-        if not (
++        _ffn_ln_cache = self.post_attention_layernorm.__dict__.pop("_opt4_last", None)
++        _run_ffn = not (
+             is_dense_ffn_fully_dp()
+             and (not self.is_layer_sparse)
+             and hidden_states.shape[0] == 0
+-        ):
+-            hidden_states = self.mlp(
+-                hidden_states,
+-                forward_batch=forward_batch,
+-            )
+-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
++        )
++        if getattr(self, "_use_custom_ar_fusion", False):
++            with self.ffn_boundary.exit(forward_batch) as ffn_exit:
++                if _run_ffn:
++                    _ffn_pq = _ffn_ln_cache[1] if (_ffn_ln_cache is not None and _ffn_ln_cache[0] is hidden_states) else None
++                    _ffn_pq_col = _ffn_ln_cache[2] if (_ffn_ln_cache is not None and _ffn_ln_cache[0] is hidden_states) else None
++                    if _ffn_pq is not None:
++                        self.mlp.__dict__["_opt4_pre_quant"] = _ffn_pq_col if isinstance(self.mlp, BailingMLP) else _ffn_pq
++                        self.mlp.__dict__["_opt4_pre_quant_col"] = _ffn_pq_col
++                    hidden_states = self.mlp(
++                        hidden_states,
++                        forward_batch=forward_batch,
++                    )
++                    self.mlp.__dict__.pop("_opt4_pre_quant", None)
++                    self.mlp.__dict__.pop("_opt4_pre_quant_col", None)
++            hidden_states = ffn_exit.finish(hidden_states)
++        else:
++            if _run_ffn:
++                _ffn_pq = _ffn_ln_cache[1] if (_ffn_ln_cache is not None and _ffn_ln_cache[0] is hidden_states) else None
++                _ffn_pq_col = _ffn_ln_cache[2] if (_ffn_ln_cache is not None and _ffn_ln_cache[0] is hidden_states) else None
++                if _ffn_pq is not None:
++                    self.mlp.__dict__["_opt4_pre_quant"] = _ffn_pq_col if isinstance(self.mlp, BailingMLP) else _ffn_pq
++                    self.mlp.__dict__["_opt4_pre_quant_col"] = _ffn_pq_col
++                hidden_states = self.mlp(
++                    hidden_states,
++                    forward_batch=forward_batch,
++                )
++                self.mlp.__dict__.pop("_opt4_pre_quant", None)
++                self.mlp.__dict__.pop("_opt4_pre_quant_col", None)
++            hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+
+         return hidden_states
+
+diff --git a/sglang/srt/models/kimi_linear.py b/sglang/srt/models/kimi_linear.py
+--- a/sglang/srt/models/kimi_linear.py
++++ b/sglang/srt/models/kimi_linear.py
+@@ -504,6 +504,25 @@ class KimiDeltaAttention(nn.Module):
+             and method.quant_config.scale_fmt == "ue8m0",
+         )
+
++    def _can_fuse_block_fp8_o_norm_quant(self, core_attn_out: torch.Tensor, norm_gate: torch.Tensor = None) -> bool:
++        import os as _os_opt2
++        if _os_opt2.environ.get("SGLANG_OPT_FUSED_KDA_NORM_QUANT", "1") != "1":
++            return False
++        if self.head_dim != 128 or core_attn_out.dtype != torch.bfloat16:
++            return False
++        if norm_gate is not None and (norm_gate.dtype != torch.bfloat16 or norm_gate.stride(-1) != 1):
++            return False
++        if getattr(self.o_norm, "bias", None) is not None or self.o_proj.bias is not None:
++            return False
++        if not getattr(self.o_proj, "input_is_parallel", False):
++            return False
++        qm = getattr(self.o_proj, "quant_method", None)
++        if qm is None or not getattr(qm, "block_quant", False):
++            return False
++        if list(getattr(qm, "weight_block_size", [])) != [128, 128]:
++            return False
++        return True
++
+     def _can_fuse_output_quant(
+         self,
+         forward_batch: ForwardBatch,
+@@ -550,7 +569,17 @@ class KimiDeltaAttention(nn.Module):
+                 else None
+             )
+             if fused is None:
+-                fused_states, _ = self.fused_qkvbfg_proj(hidden_states)
++                _pq = self.__dict__.get("_opt4_pre_quant", None)
++                _in_proj = (
++                    _pq
++                    if (
++                        _pq is not None
++                        and getattr(getattr(self.fused_qkvbfg_proj, "quant_method", None), "block_quant", False)
++                        and list(getattr(self.fused_qkvbfg_proj.quant_method, "weight_block_size", [])) == [128, 128]
++                    )
++                    else hidden_states
++                )
++                fused_states, _ = self.fused_qkvbfg_proj(_in_proj)
+             else:
+                 fused_states, beta = fused
+             split_states = torch.split(fused_states, self.split_sizes, dim=-1)
+@@ -567,7 +596,17 @@ class KimiDeltaAttention(nn.Module):
+                 g_proj_states,
+             )
+
+-        fused_states = self.fused_qkvbfg_a_proj(hidden_states)
++        _pq = self.__dict__.get("_opt4_pre_quant", None)
++        _in_proj_a = (
++            _pq
++            if (
++                _pq is not None
++                and getattr(getattr(self.fused_qkvbfg_a_proj, "quant_method", None), "block_quant", False)
++                and list(getattr(self.fused_qkvbfg_a_proj.quant_method, "weight_block_size", [])) == [128, 128]
++            )
++            else hidden_states
++        )
++        fused_states = self.fused_qkvbfg_a_proj(_in_proj_a)
+
+         qkv, beta, fg_a_states = torch.split(
+             fused_states,
+@@ -630,6 +669,18 @@ class KimiDeltaAttention(nn.Module):
+                 self.o_norm.weight,
+                 self.o_norm.eps,
+             )
++        elif self._can_fuse_block_fp8_o_norm_quant(core_attn_out, norm_gate):
++            from rc_kda import rms_norm_gated_fp8_quant
++            _m_tok = norm_gate.shape[0]
++            core_attn_out = rms_norm_gated_fp8_quant(
++                core_attn_out,
++                norm_gate,
++                self.o_norm.weight,
++                eps=self.o_norm.eps,
++                activation=getattr(self.o_norm, "activation", "swish"),
++                scale_ue8m0=(_m_tok >= 32),
++                col_major_scale=(1 <= _m_tok < 32 and _m_tok % 4 == 0),
++            )
+         else:
+             core_attn_out = self.o_norm(core_attn_out, norm_gate)
+             core_attn_out = core_attn_out.squeeze(0).flatten(-2)  # 1 n h d -> n (h d)
+diff --git a/sglang/srt/parser/reasoning_parser.py b/sglang/srt/parser/reasoning_parser.py
+--- a/sglang/srt/parser/reasoning_parser.py
++++ b/sglang/srt/parser/reasoning_parser.py
+@@ -1018,7 +1018,7 @@ class Ling3Detector(Glm45Detector):
+         force_reasoning: bool = False,
+         continue_final_message: bool = False,
+         previous_content: str = "",
+-        force_nonempty_content: bool = True,
++        force_nonempty_content: bool = False,
+     ):
+         super().__init__(
+             stream_reasoning=stream_reasoning,
+diff --git a/sglang/srt/speculative/draft_utils.py b/sglang/srt/speculative/draft_utils.py
+--- a/sglang/srt/speculative/draft_utils.py
++++ b/sglang/srt/speculative/draft_utils.py
+@@ -142,9 +142,10 @@ class DraftBackendFactory:
+             "dsv4": self._create_dsv4_prefill_backend,
+             "ernie55": self._create_ernie55_prefill_backend,
+         }
++        spec_is_decode = get_spec().speculative_attention_mode == "decode"
+         backend_name = (
+             "decode_attention_backend"
+-            if get_spec().speculative_attention_mode == "decode"
++            if spec_is_decode
+             else "prefill_attention_backend"
+         )
+         backend = self._create_backend(
+@@ -152,6 +153,19 @@ class DraftBackendFactory:
+             backend_map,
+             "EAGLE is not supported in attention backend {backend_type}",
+         )
++        if spec_is_decode and self.draft_attn_backend is None:
++            prefill_b, decode_b = attention_backends()
++            if prefill_b and decode_b and prefill_b != decode_b and prefill_b in backend_map:
++                from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
++                prefill_backend = self._create_backend(
++                    "prefill_attention_backend",
++                    backend_map,
++                    "EAGLE is not supported in prefill attention backend {backend_type}",
++                )
++                wrapped_hyb = HybridAttnBackend(self.draft_model_runner, prefill_backend, backend)
++                wrapped_hyb.prefill_attention_backend_str = prefill_backend.prefill_attention_backend_str
++                wrapped_hyb.decode_attention_backend_str = backend.decode_attention_backend_str
++                backend = wrapped_hyb
+         # A draft with conv layers of its own (Inkling) needs its sidecar here too.
+         from sglang.srt.layers.attention.attention_registry import (
+             attn_backend_wrapper_for_draft_extend,
+diff --git a/sglang/srt/speculative/eagle_worker_v2.py b/sglang/srt/speculative/eagle_worker_v2.py
+--- a/sglang/srt/speculative/eagle_worker_v2.py
++++ b/sglang/srt/speculative/eagle_worker_v2.py
+@@ -677,8 +677,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+
+             graph_supported_backend_types.append(FlashMLABackend)
+
++        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
++
++        _draft_extend_check_backend = (
++            self.draft_extend_attn_backend._select_backend(ForwardMode.DRAFT_EXTEND_V2)
++            if isinstance(self.draft_extend_attn_backend, HybridAttnBackend)
++            else self.draft_extend_attn_backend
++        )
+         graph_supported_backend = isinstance(
+-            self.draft_extend_attn_backend,
++            _draft_extend_check_backend,
+             tuple(graph_supported_backend_types),
+         )
+         supports_cuda_draft_extend_graph = (
+@@ -1853,6 +1860,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
+     def _forward_prefill_batch(
+         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
+     ):
++        import steering_runtime
++        steering_runtime.install()
++        steering_runtime.runtime.admit(batch)
+         # Target prefill
+         target_capture_mode = (
+             CaptureHiddenMode.NULL
+@@ -2288,6 +2298,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
+             dw._rebuild_topk1_chain_buffers()
+
+     def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None, grammar_barrier=None):
++        import steering_runtime
++        steering_runtime.runtime.verify(batch, self.topk, self.speculative_num_draft_tokens)
+         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
+         # every request allows it, in the post-verify graphs and the eager verify
+         max_top_k = compact_verify_max_top_k(batch)

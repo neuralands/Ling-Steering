@@ -1,0 +1,19 @@
+{
+  "pipeline": "steering",
+  "model": "Ling-3.2-air",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "stop_token_ids": [
+      156892,
+      156895
+    ],
+    "skip_special_tokens": false
+  },
+  "completion_limit": 131072
+}

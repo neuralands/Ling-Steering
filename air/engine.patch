@@ -1,0 +1,843 @@
+--- a/rc_chunk_delta_h.py
++++ b/rc_chunk_delta_h.py
+@@ -10,11 +10,12 @@
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
+-
+-from .index import prepare_chunk_indices, prepare_chunk_offsets
+-from .op import exp, exp2
+-from .utils import FLA_CHUNK_SIZE, use_cuda_graph
++import triton, triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices, prepare_chunk_offsets
++from rc_op import exp, exp2
++FLA_CHUNK_SIZE=64
++from sglang.kernels.ops.attention.fla.utils import use_cuda_graph
+
+ NUM_WARPS = [2, 4, 8, 16]
+ # Triton's AMD backend fails to lower this kernel with num_stages=4.
+@@ -33,12 +34,7 @@
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4]
+-        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+-        for BV in [32, 64]
+-    ],
++    configs=[triton.Config({"BV": 32}, num_warps=4, num_stages=3)],
+     key=["H", "K", "V", "BT"],
+     use_cuda_graph=use_cuda_graph,
+ )
+--- a/rc_cumsum.py
++++ b/rc_cumsum.py
+@@ -10,10 +10,10 @@
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
+-
+-from .index import prepare_chunk_indices
+-from .utils import check_shared_mem, input_guard
++import triton, triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.utils import check_shared_mem, input_guard
+
+ BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
+
+@@ -71,11 +71,7 @@
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BS": BS}, num_warps=num_warps)
+-        for BS in BS_LIST
+-        for num_warps in [2, 4, 8]
+-    ],
++    configs=[triton.Config({"BS": 32}, num_warps=4, num_stages=3)],
+     key=["B", "H", "S", "BT", "IS_VARLEN", "REVERSE"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+--- a/rc_kda.py
++++ b/rc_kda.py
+@@ -12,18 +12,20 @@
+ import torch
+ import torch.nn as nn
+
+-from vllm.model_executor.custom_op import CustomOp
+-from vllm.triton_utils import tl, triton
+-from vllm.utils.math_utils import RCP_LN2, cdiv, next_power_of_2
+-
+-from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
+-from .cumsum import chunk_local_cumsum
+-from .fused_recurrent import fused_recurrent_gated_delta_rule_fwd_kernel
+-from .index import prepare_chunk_indices
+-from .l2norm import l2norm_fwd
+-from .op import exp2, log
+-from .solve_tril import solve_tril
+-from .utils import FLA_CHUNK_SIZE, is_amd
++
++import triton, triton.language as tl
++from triton import cdiv, next_power_of_2
++RCP_LN2=1.4426950216
++
++from rc_chunk_delta_h import chunk_gated_delta_rule_fwd_h
++from rc_cumsum import chunk_local_cumsum
++from sglang.kernels.ops.attention.fla.fused_recurrent import fused_recurrent_gated_delta_rule_fwd_kernel
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
++from rc_op import exp2, log
++from rc_solve_tril import solve_tril
++FLA_CHUNK_SIZE=64
++from sglang.kernels.ops.attention.fla.utils import is_amd
+
+ BT_LIST_AUTOTUNE = [32, 64, 128]
+ NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
+@@ -453,8 +455,7 @@
+     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
+
+
+-@CustomOp.register("fused_rms_norm_gated")
+-class FusedRMSNormGated(CustomOp):
++class FusedRMSNormGated(nn.Module):
+     def __init__(
+         self,
+         hidden_size: int,
+@@ -547,12 +548,7 @@
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
+-        for BK in [32, 64]
+-        for num_warps in [1, 2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({"BK": 32}, num_warps=1, num_stages=3)],
+     key=["BC"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -651,7 +647,7 @@
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]],
++    configs=[triton.Config({}, num_warps=8, num_stages=3)],
+     key=["BK", "BT"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -818,11 +814,7 @@
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({}, num_warps=4, num_stages=3)],
+     key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -967,13 +959,7 @@
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+-        for BK in [32, 64]
+-        for BV in [64, 128]
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4]
+-    ],
++    configs=[triton.Config({"BK": 64, "BV": 64}, num_warps=8, num_stages=2)],
+     key=["BT"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+@@ -1478,12 +1464,7 @@
+
+
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BT": bt}, num_warps=nw, num_stages=ns)
+-        for bt in BT_LIST_AUTOTUNE
+-        for nw in NUM_WARPS_AUTOTUNE
+-        for ns in [2, 3]
+-    ],
++    configs=[triton.Config({"BT": 32}, num_warps=32, num_stages=3)],
+     key=["H", "D"],
+ )
+ @triton.jit
+--- a/rc_op.py
++++ b/rc_op.py
+@@ -9,9 +9,10 @@
+
+ import os
+
+-from vllm.triton_utils import tl, tldevice, triton
++import triton, triton.language as tl
++from triton.language.extra import libdevice as tldevice
+
+-from .utils import is_gather_supported
++from sglang.kernels.ops.attention.fla.utils import is_gather_supported
+
+ if os.environ.get("FLA_USE_FAST_OPS", "0") == "1":
+     exp = tldevice.fast_expf
+--- a/rc_solve_tril.py
++++ b/rc_solve_tril.py
+@@ -12,11 +12,12 @@
+
+ import torch
+
+-from vllm.triton_utils import tl, triton
+-
+-from .index import prepare_chunk_indices
+-from .op import make_tensor_descriptor
+-from .utils import input_guard, is_amd, is_tma_supported
++import triton, triton.language as tl
++
++from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
++from rc_op import make_tensor_descriptor
++from sglang.kernels.ops.attention.fla.utils import input_guard, is_amd
++is_tma_supported=False
+
+ FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
+ ALLOWED_TRIL_PRECISIONS = ["ieee", "tf32"] if is_amd else ["ieee", "tf32", "tf32x3"]
+@@ -216,11 +217,7 @@
+
+ @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+ @triton.autotune(
+-    configs=[
+-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+-        for num_warps in [2, 4, 8]
+-        for num_stages in [2, 3, 4, 5]
+-    ],
++    configs=[triton.Config({}, num_warps=2, num_stages=3)],
+     key=["H", "BT", "IS_VARLEN"],
+ )
+ @triton.jit(do_not_specialize=["T"])
+--- a/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
++++ b/sglang/kernels/ops/moe/fused_moe_triton_kernels.py
+@@ -894,7 +894,7 @@
+                 if pad_k:
+                     A = F.pad(A, (0, pad_k))
+                 if _is_cuda:
+-                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
++                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k, scale_ue8m0=True)
+                 else:
+                     A, A_scale = per_token_group_quant_fp8(A, block_k)
+             assert triton.cdiv(A.shape[-1], block_k) == A_scale.shape[-1]
+--- a/sglang/srt/entrypoints/http_server.py
++++ b/sglang/srt/entrypoints/http_server.py
+@@ -781,6 +781,8 @@
+     If the server is not running anything, this request will be run, so we know whether the server is healthy.
+     """
+
++    if request.url.path == "/health" and os.path.isfile(os.getenv("LING_DRAIN_FILE", "")):
++        return Response(status_code=503)
+     if _global_state.tokenizer_manager.gracefully_exit:
+         logger.info("Health check request received during shutdown. Returning 503.")
+         return Response(status_code=503)
+--- a/sglang/srt/entrypoints/openai/protocol.py
++++ b/sglang/srt/entrypoints/openai/protocol.py
+@@ -387,6 +387,13 @@
+
+
+ class CompletionRequest(PDRoutingFields):
++
++    @model_validator(mode="before")
++    @classmethod
++    def adapt_recheck(cls, data):
++        from steering_settings import openai
++        return openai(data, chat=False)
++
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/completions/create
+     model: str = Field(
+@@ -974,6 +981,13 @@
+
+
+ class ChatCompletionRequest(PDRoutingFields):
++
++    @model_validator(mode="before")
++    @classmethod
++    def adapt_recheck(cls, data):
++        from steering_settings import openai
++        return openai(data, chat=True)
++
+     _response_parser_prefix: str = PrivateAttr(default="")
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+@@ -1149,6 +1163,15 @@
+         "repetition_penalty": 1.0,
+     }
+
++    @field_validator("input_ids", mode="wrap")
++    @classmethod
++    def validate_flat_prompt(cls, value, handler):
++        if type(value) is list and len(value) >= 4096:
++            from retention import flat_ids
++            if flat_ids(value):
++                return value.copy()
++        return handler(value)
++
+     @model_validator(mode="wrap")
+     @classmethod
+     def set_tool_choice_default(cls, values, handler):
+@@ -1417,6 +1440,8 @@
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler):
+         data = handler(self)
++        if "reasoning_content" in data:
++            data["reasoning"] = data.pop("reasoning_content")
+         if self.tool_calls is None:
+             data.pop("tool_calls", None)
+         return data
+@@ -1472,6 +1497,11 @@
+         data = handler(self)
+         if self.sglext is None:
+             data.pop("sglext", None)
++        if self.model == "Ling-3.2-air":
++            for item in data.get("choices", []):
++                message = item.get("message", {})
++                if "reasoning" in message:
++                    message["reasoning_content"] = message.pop("reasoning")
+         return data
+
+
+@@ -1485,6 +1515,8 @@
+     @model_serializer(mode="wrap")
+     def _serialize(self, handler, info: SerializationInfo):
+         data = handler(self)
++        if "reasoning_content" in data:
++            data["reasoning"] = data.pop("reasoning_content")
+         # Without the context, null keys stay: OpenAI SDK clients read
+         # reasoning_content as an attribute.
+         if _is_stream_delta(info):
+--- a/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1021,6 +1021,10 @@
+         validate_max_output_tokens: bool = True,
+     ) -> str | None:
+         """Validate that the input is valid."""
++        import steering_pipeline
++        invalid = steering_pipeline.validate(request)
++        if invalid:
++            return invalid
+         if not request.messages:
+             return "Messages cannot be empty."
+
+@@ -2374,8 +2378,13 @@
+     ) -> StreamingResponse | ErrorResponse:
+         """Handle streaming chat completion request"""
+         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+-        generator = self._generate_chat_stream(
+-            adapted_request, request, raw_request, wire=wire_response
++        from steering_stream import buffered_chat
++
++        usage = should_include_usage(
++            request.stream_options, get_serving().stream_response_default_include_usage
++        )
++        generator = buffered_chat(
++            self, adapted_request, request, raw_request, wire_response, usage
+         )
+
+         # Kick-start the generator to trigger validation before HTTP 200 is sent.
+@@ -2397,9 +2406,7 @@
+         return _ClosingStreamingResponse(
+             prepend_first_chunk(),
+             media_type="text/event-stream",
+-            # The first chunk is out, so the wire has seen the first engine event.
+-            headers=wire_response.headers() or None,
+-            background=self.tokenizer_manager.create_abort_task(adapted_request),
++            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+         )
+
+     async def _generate_chat_stream(
+@@ -2853,9 +2860,8 @@
+         ),
+     ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
+         try:
+-            ret = await self.tokenizer_manager.generate_request(
+-                adapted_request, raw_request
+-            ).__anext__()
++            import steering_pipeline
++            ret = await steering_pipeline.generate(self.tokenizer_manager, adapted_request, raw_request)
+         except ValueError as e:
+             return self.create_error_response(str(e))
+
+--- a/sglang/srt/entrypoints/openai/sse_utils.py
++++ b/sglang/srt/entrypoints/openai/sse_utils.py
+@@ -10,7 +10,14 @@
+ _SSE_NL_B = b"\n\n"
+
+
+-class StreamDelta(msgspec.Struct, omit_defaults=True):
++class StreamDelta(msgspec.Struct, omit_defaults=True, rename={"reasoning_content": "reasoning"}):
++
++    reasoning_content: Union[Optional[str], msgspec.UnsetType]
++    role: Optional[str] = None
++    content: Optional[str] = None
++
++
++class OfficialStreamDelta(msgspec.Struct, omit_defaults=True):
+     """Delta content for streaming responses.
+
+     OpenAI Python SDK's ChoiceDelta does not declare reasoning_content; it is
+@@ -88,7 +95,7 @@
+     """
+     if reasoning_content is None and omit_null_reasoning:
+         reasoning_content = msgspec.UNSET
+-    delta = StreamDelta(
++    delta = (OfficialStreamDelta if model == "Ling-3.2-air" else StreamDelta)(
+         role=role,
+         content=content,
+         reasoning_content=reasoning_content,
+--- a/sglang/srt/function_call/ling3_detector.py
++++ b/sglang/srt/function_call/ling3_detector.py
+@@ -21,6 +21,13 @@
+         re.DOTALL,
+     )
+
++    def _parse_argument_pairs(self, pairs, func_name, tools):
++        arguments = super()._parse_argument_pairs(pairs, func_name, tools)
++        flag = arguments.get("is_input")
++        if func_name == "execute_bash" and isinstance(flag, str) and flag.lower() in ("true", "false"):
++            arguments["is_input"] = flag.lower()
++        return arguments
++
+     def __init__(self):
+         super().__init__()
+         self.func_detail_regex = re.compile(
+--- a/sglang/srt/layers/attention/linear/kernels/kda_triton.py
++++ b/sglang/srt/layers/attention/linear/kernels/kda_triton.py
+@@ -260,6 +260,16 @@
+             )
+             if out is not None:
+                 return out
++        if beta_is_raw and not return_intermediate_states and not kwargs.get('is_spec_decode') and not torch.cuda.is_current_stream_capturing() and kwargs.get("track_state") is None:
++            from rc_kda import chunk_kda as reference_chunk, fused_kda_gate
++            assert kwargs.get("track_state") is None
++            gate=fused_kda_gate(g.reshape(q.shape[1],-1).contiguous(), A_log, q.size(-1),g_bias=dt_bias,lower_bound=lower_bound)
++            out,state=reference_chunk(
++                q=q,k=k,v=v,g=gate.unsqueeze(0),beta=beta.float().sigmoid().reshape(q.shape[:3]).contiguous(),
++                initial_state=ssm_states[cache_indices].contiguous(),output_final_state=True,
++                use_qk_l2norm_in_kernel=True,safe_gate=True,lower_bound=lower_bound,cu_seqlens=query_start_loc)
++            ssm_states[cache_indices]=state.to(ssm_states.dtype)
++            return out
+         return chunk_kda(
+             q=q,
+             k=k,
+--- a/sglang/srt/layers/layernorm.py
++++ b/sglang/srt/layers/layernorm.py
+@@ -557,6 +557,11 @@
+         post_residual_addition: Optional[torch.Tensor] = None,
+         quant_linear: Optional[nn.Module] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
++        if residual is not None and x.dtype == residual.dtype == torch.bfloat16 and x.numel():
++            if post_residual_addition is not None:
++                residual = residual + post_residual_addition
++            summed = x + residual
++            return self.forward_cuda(summed, quant_linear=quant_linear), summed
+         if quant_linear is None:
+             quant_linear = self._quant_linear
+         if x.numel() == 0:
+--- a/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
++++ b/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+@@ -807,6 +807,17 @@
+                     gemm1_alpha,
+                     gemm1_limit,
+                 )
++        elif (
++            _is_cuda and not filter_expert and not down_moe_use_tma
++            and gemm1_limit is None and swiglu_limit is None
++            and a2_scale is None and hooks is None and use_fp8_w8a8
++            and block_shape is not None and block_shape[1] == 128
++            and (w2_block_shape is None or w2_block_shape[1] == 128)
++            and N == 512 and hidden_states.dtype == torch.bfloat16
++            and 0 < total_tokens <= 256 and intermediate_cache1.is_contiguous()
++        ):
++            from steering_runtime import routed_swiglu_fp8
++            intermediate_cache2, a2_scale = routed_swiglu_fp8(intermediate_cache1.view(-1, N))
+         elif use_native_fused_fp8_tail:
+             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
+                 intermediate_cache1.view(-1, N),
+@@ -870,9 +881,11 @@
+                     swiglu_limit=swiglu_limit_for_triton,
+                 )
+         elif _is_cuda or _is_hip or _is_xpu:
+-            silu_and_mul(
+-                intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
+-            )
++            if not filter_expert and _is_cuda:
++                gate,up=intermediate_cache1.view(-1,N).chunk(2,dim=-1)
++                torch.mul(torch.nn.functional.silu(gate),up,out=intermediate_cache2.view_as(gate))
++            else:
++                silu_and_mul(intermediate_cache1.view(-1,N),intermediate_cache2,**row_filter)
+         elif _is_musa:
+             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
+         else:
+--- a/sglang/srt/layers/quantization/fp8.py
++++ b/sglang/srt/layers/quantization/fp8.py
+@@ -874,6 +874,22 @@
+             )
+             return
+         else:
++            assert get_platform().is_sm90 and list(self.weight_block_size)==[128,128]
++            w=layer.weight.data
++            s=layer.weight_scale_inv.data
++            assert w.dtype == torch.float8_e4m3fn and s.dtype == torch.float32
++            m,k=w.shape
++            nm,nk=(m+127)//128,(k+127)//128
++            assert s.shape==(nm,nk),(w.shape,s.shape)
++            a=w.float()
++            if m%128 or k%128:
++                a=torch.nn.functional.pad(a,(0,128*nk-k,0,128*nm-m))
++            blocks=a.view(nm,128,nk,128)
++            x=blocks.float()*s[:,None,:,None]
++            sc=(x.abs().amax((1,3)).clamp_min(1e-4)/448.0).log2().ceil().exp2()
++            w.copy_((x*sc.reciprocal()[:,None,:,None]).reshape_as(a)[:m,:k].to(w.dtype))
++            s.copy_(sc)
++            del a,x,blocks,w,s,sc
+             # Requantize block scales to UE8M0 when DeepGEMM is the active runner.
+             requant_block_scale_ue8m0_for_deepgemm(
+                 layer.weight,
+--- a/sglang/srt/layers/quantization/fp8_utils.py
++++ b/sglang/srt/layers/quantization/fp8_utils.py
+@@ -825,6 +825,8 @@
+             )
+         return partial(triton_w8a8_block_fp8_linear, act_scale_ue8m0=act_scale_ue8m0)
+
++    if weight_block_size is not None and list(weight_block_size)==[128,128]:
++        return _dispatch_explicit_backend(type(backend).FLASHINFER_DEEPGEMM)
+     # Handle explicit backend selection via --fp8-gemm-backend
+     if not backend.is_auto():
+         linear = _dispatch_explicit_backend(backend)
+@@ -1986,7 +1988,7 @@
+     input_2d = input.view(-1, input.shape[-1])
+     output_shape = [*input.shape[:-1], weight.shape[0]]
+
+-    if get_platform().is_sm90 and act_scale_ue8m0:
++    if get_platform().is_sm90 and list(block_size)==[128,128]:
+         # Keep the checkpoint's power-of-two activation quantization. SM90
+         # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
+         q_input, x_scale = sglang_per_token_group_quant_fp8(
+--- a/sglang/srt/managers/io_struct.py
++++ b/sglang/srt/managers/io_struct.py
+@@ -487,6 +487,8 @@
+             ValueError: If inputs are not properly specified (e.g., none or all of
+                        text, input_ids, input_embeds are provided)
+         """
++        from steering_settings import native
++        self.sampling_params = native(self.sampling_params)
+         self._validate_inputs()
+         self._determine_batch_size()
+         if self.session_id is not None and self.session_params is not None:
+--- a/sglang/srt/managers/schedule_batch.py
++++ b/sglang/srt/managers/schedule_batch.py
+@@ -1252,6 +1252,12 @@
+     def _compute_max_prefix_len(self, input_len: int) -> int:
+         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
+         max_prefix_len = input_len - 1
++        flags = self.sampling_params.custom_params
++        if isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            limit = len(self.origin_input_ids) - 1
++            if flags["_steering_phase"] == "answer":
++                limit = min(limit, int(flags["_steering_limit"]))
++            max_prefix_len = min(max_prefix_len, (limit // 4096) * 4096)
+         if (
+             self.dllm_config is not None
+             and self.dllm_config.requires_separate_context_encoding
+--- a/sglang/srt/managers/scheduler_components/request_retirer.py
++++ b/sglang/srt/managers/scheduler_components/request_retirer.py
+@@ -95,6 +95,9 @@
+         """Give back what an ended request holds; the caller finishes and streams it."""
+         _leave_owner_list(req)
+         record_exit(req, "release")
++        import steering_runtime
++        if steering_runtime.runtime is not None and req.output_ids:
++            steering_runtime.runtime.receipt(req)
+         if self.release_observer is not None:
+             self.release_observer(req)
+         self.penalty_status_pool.free(req)
+--- a/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -965,6 +965,11 @@
+         its branching point or, on a PD prefill worker, once its prompt is complete.
+         A sliding-window tree keeps every chunk: prefill frees window rows only
+         behind a checkpoint the tree takes."""
++        flags = req.sampling_params.custom_params
++        if isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            end = ((len(req.origin_input_ids) - 1) // 4096) * 4096
++            return not (flags["_steering_phase"] == "think" and end > 0
++                        and checkpoint_len == end and token_ids_len == end)
+         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
+             return False
+         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
+@@ -998,6 +1003,9 @@
+                 storage, sub_pool = self._state()
+                 cache_len -= storage.settle_replay(sub_pool, req.kv.mamba_pool_idx)
+
++        flags = req.sampling_params.custom_params
++        if is_finished and isinstance(flags, dict) and flags.get("_steering_phase") in ("think", "answer"):
++            return 0
+         if is_finished:
+             if cache_len is None:
+                 cache_len = 0
+--- a/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -1460,6 +1460,16 @@
+                                     tp_group=get_parallel().tp_group,
+                                 ) as forward,
+                             ):
++                                if self.capture_forward_mode.is_target_verify() and not self.model_runner.is_draft_worker:
++                                    import steering_runtime
++                                    steering_runtime.install()
++                                    if variant_label is not None:
++                                        raise RuntimeError("Recheck reference graph requires no LoRA")
++                                    steering_runtime.capture_reference=True
++                                    try:
++                                        self.capture_one_shape(bs,forward,"rc_vanilla",attention_variant)
++                                    finally:
++                                        steering_runtime.capture_reference=False
+                                 self.capture_one_shape(
+                                     bs,
+                                     forward,
+@@ -2193,7 +2203,16 @@
+             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
+                 self._publish_read_done(in_graph=False)
+
+-            output = self.backend.replay(self._replay_graph_key, forward_batch)
++            rc_key=self._replay_graph_key
++            if self.capture_forward_mode.is_target_verify() and not self.model_runner.is_draft_worker:
++                import steering_runtime
++                rc=steering_runtime.runtime
++                if rc.clean:
++                    rc_key=dataclasses.replace(rc_key,variant_label="rc_vanilla")
++                if rc.rank==0 and rc.clean not in rc.reported:
++                    print("Recheck graph replay:", "stock" if rc.clean else "active", flush=True)
++                    rc.reported.add(rc.clean)
++            output = self.backend.replay(rc_key, forward_batch)
+
+             if shared_read_ends is SharedReadEnds.IN_REPLAY:
+                 self._publish_read_done(in_graph=True)
+--- a/sglang/srt/models/bailing_moe_v3.py
++++ b/sglang/srt/models/bailing_moe_v3.py
+@@ -134,8 +134,13 @@
+
+
+ def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[dict]]:
+-    rope_parameters = config.rope_parameters
+-    rope_theta = rope_parameters.get("rope_theta", 600000)
++    rope_parameters = dict(config.rope_parameters)
++    rope_theta = rope_parameters["rope_theta"]
++    assert config.max_position_embeddings == 1048576
++    assert rope_parameters["rope_type"] == "yarn" and rope_parameters["factor"] == 4
++    assert rope_parameters["original_max_position_embeddings"] == 262144
++    assert list(rope_parameters["mrope_section"]) == [8,12,12] and rope_parameters["video_rope"]
++    assert rope_theta == 6000000 and config.qk_rope_head_dim == 64
+     rope_type = rope_parameters.get("rope_type")
+     # VL uses default RoPE with additional multimodal position parameters.
+     rope_scaling = (
+@@ -391,6 +396,8 @@
+         )
+
+
++import steering_runtime as _rc
++
+ class BailingMLP(nn.Module):
+     def __init__(
+         self,
+@@ -472,7 +479,14 @@
+     ):
+         x, _ = self.gate_up_proj(x)
+
+-        if self.padded_size_per_partition is not None:
++        if (
++            self.padded_size_per_partition == 256 and self.effective_size_per_partition == 192
++            and self.swiglu_limit in (None, 5, 7)
++            and x.is_cuda and x.is_contiguous() and x.dtype == torch.bfloat16
++            and x.ndim == 2 and x.shape[1] == 512 and x.shape[0] > 0
++        ):
++            x = _rc.shared_swiglu(x, self.swiglu_limit)
++        elif self.padded_size_per_partition is not None:
+             gate_padded = x[..., : self.padded_size_per_partition]
+             up_padded = x[..., self.padded_size_per_partition :]
+
+@@ -494,9 +508,13 @@
+                 up = x[..., d:].clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+                 x = gate * up
+             else:
+-                x = self.act_fn(x)
+-
++                left,right=x.chunk(2,dim=-1)
++                x = F.silu(left) * right
++
++        local_input = x
+         x, _ = self.down_proj(x)
++        if getattr(self, "_rc_active", False):
++            _rc.runtime.correct(local_input, x)
+         return x
+
+
+@@ -720,7 +738,7 @@
+             hidden_size=self.hidden_size,
+             intermediate_size=padded_intermediate_size or self.intermediate_size,
+             quant_config=quant_config,
+-            routed_scaling_factor=self.routed_scaling_factor,
++            routed_scaling_factor=1.0,
+             prefix=f"{prefix}.experts",
+             gemm1_clamp_limit=self.expert_swiglu_limit,
+         )
+@@ -763,7 +781,7 @@
+             or ("sigmoid" if self.correction_bias is not None else "softmax"),
+             routed_scaling_factor=self.routed_scaling_factor,
+             apply_routed_scaling_factor_on_output=(
+-                self.experts.should_fuse_routed_scaling_factor_in_topk
++                True
+             ),
+             fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
+             is_fp4_experts=(
+@@ -816,6 +834,10 @@
+             )
+         else:
+             self.shared_experts = None
++
++        if self.layer_id == 41:
++            if self.shared_experts is None or self.shared_experts.intermediate_size != 768 or self.shared_experts.padded_size_per_partition != 256 or self.shared_experts.effective_size_per_partition != 192 or self._enable_a2a_moe:
++                raise RuntimeError("Expected a padded nonfused shared expert")
+
+     def load_fp8_tp_padded_weight(self, name, loaded_weight) -> Optional[str]:
+         if ".mlp." not in name:
+@@ -917,6 +939,13 @@
+         hidden_states: torch.Tensor,
+         forward_batch: Optional[ForwardBatch] = None,
+     ) -> torch.Tensor:
++        if self.layer_id in (2,41):
++            verify = (forward_batch is not None and forward_batch.forward_mode.is_target_verify()
++                      and not _rc.capture_reference and _rc.runtime is not None)
++            if self.layer_id == 2 and verify:
++                _rc.runtime.observe(hidden_states, forward_batch)
++            elif self.layer_id == 41:
++                self.shared_experts._rc_active = verify
+         if self._enable_a2a_moe:
+             return self.forward_deepep(hidden_states, forward_batch)
+         return self.forward_normal(hidden_states, forward_batch)
+--- a/sglang/srt/parser/reasoning_parser.py
++++ b/sglang/srt/parser/reasoning_parser.py
+@@ -1018,7 +1018,7 @@
+         force_reasoning: bool = False,
+         continue_final_message: bool = False,
+         previous_content: str = "",
+-        force_nonempty_content: bool = True,
++        force_nonempty_content: bool = False,
+     ):
+         super().__init__(
+             stream_reasoning=stream_reasoning,
+--- a/sglang/srt/speculative/eagle_worker_v2.py
++++ b/sglang/srt/speculative/eagle_worker_v2.py
+@@ -1853,6 +1853,9 @@
+     def _forward_prefill_batch(
+         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
+     ):
++        import steering_runtime
++        steering_runtime.install()
++        steering_runtime.runtime.admit(batch)
+         # Target prefill
+         target_capture_mode = (
+             CaptureHiddenMode.NULL
+@@ -2288,6 +2291,8 @@
+             dw._rebuild_topk1_chain_buffers()
+
+     def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None, grammar_barrier=None):
++        import steering_runtime
++        steering_runtime.runtime.verify(batch, self.topk, self.speculative_num_draft_tokens)
+         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
+         # every request allows it, in the post-verify graphs and the eager verify
+         max_top_k = compact_verify_max_top_k(batch)
+--- a/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
++++ b/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
+@@ -329,6 +329,19 @@
+                 )
+     if return_down_config:
+         if (
++            not override_config and lookup is None and M in (1, 4) and top_k == 8
++            and os.getenv("STEERING_TP4_TUNE_MOE") == "1"
++            and "H100" in get_device_name()
++            and tuple(w1_shape) == (512, 512, 2560)
++            and tuple(w2_shape) == (512, 2560, 256)
++            and dtype == "fp8_w8a8" and block_shape is not None
++            and list(block_shape) == [128, 128]
++        ):
++            config = dict(config, BLOCK_SIZE_N=64,
++                          num_stages=3 if M == 1 else 5, num_warps=4)
++            down_config = dict(down_config or config, BLOCK_SIZE_N=64,
++                               num_stages=2, num_warps=4)
++        if (
+             down_config is not None
+             and config["BLOCK_SIZE_M"] != down_config["BLOCK_SIZE_M"]
+         ):
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -1122,7 +1122,14 @@
+                     tokenized_obj = await self._tokenize_one_request(obj)
+                     state = self.rid_to_state[obj.rid]
+                     if obj.return_prompt_token_ids:
+-                        state.prompt_token_ids = list(tokenized_obj.input_ids)
++                        from retention import prompt_snapshot
++                        _cp = obj.sampling_params.get("custom_params") if isinstance(obj.sampling_params, dict) else None
++                        _ids = tokenized_obj.input_ids
++                        if (isinstance(_cp, dict) and _cp.get("_steering_phase") == "think"
++                                and type(_ids) is array and _ids.typecode == "q" and len(_ids) >= 4096):
++                            state.prompt_token_ids = _ids[:]
++                        else:
++                            state.prompt_token_ids = prompt_snapshot(_ids, obj.input_ids)
+                     await self._send_one_request(tokenized_obj)
+                     if obj.input_ids is not None and not self._reads_input_ids_late():
+                         obj.input_ids = None
+@@ -1830,8 +1837,9 @@
+         token_type_ids: Optional[List[int]] = None,
+     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
+         """Create a tokenized request object from common parameters."""
++        from retention import scheduler_ids
+         input_ids_arr: Optional[array[int]] = (
+-            array("q", input_ids) if input_ids is not None else None
++            scheduler_ids(input_ids) if input_ids is not None else None
+         )
+         # Parse sampling parameters
+         # Note: if there are preferred sampling params, we use them if they are not
+--- a/sglang/kernels/ops/attention/fla/kda.py
++++ b/sglang/kernels/ops/attention/fla/kda.py
+@@ -6,6 +6,7 @@
+ # the following copyright notice:
+ # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+
++import os
+ from typing import Optional
+
+ import torch
+@@ -851,11 +852,15 @@
+     }
+ )
+ @triton.autotune(
+-    configs=[
+-        triton.Config({"BS": BS}, num_warps=num_warps)
+-        for BS in BS_LIST
+-        for num_warps in [2, 4, 8]
+-    ],
++    configs=(
++        [triton.Config({"BS": 32}, num_warps=2)]
++        if os.getenv("STEERING_TP4_STABLE_KDA") == "1"
++        else [
++            triton.Config({"BS": BS}, num_warps=num_warps)
++            for BS in BS_LIST
++            for num_warps in [2, 4, 8]
++        ]
++    ),
+     key=["H", "S", "BT", "IS_VARLEN", "HAS_BETA"],
+ )
+ @triton.jit(do_not_specialize=["T"])
